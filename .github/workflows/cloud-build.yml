@@ -1,0 +1,114 @@
+name: cloud-build
+
+# 云端构建唯一入口：推送 fork-* 分支自动触发，也可 gh workflow run 手动触发。
+# 只使用仓库自带 GITHUB_TOKEN（只读），不引用任何用户 token/密钥。
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'fork-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Ensure Rust toolchain (pin to local 1.96.0; vendored cc 1.2.60 has #![deny(warnings)])
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.96.0'
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Gate 1 cargo check
+        run: cargo check --manifest-path src-tauri/Cargo.toml
+
+      - name: Gate 1b cargo test (cross-edition sync)
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: '4'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_TEST_LTO: 'off'
+          CARGO_PROFILE_TEST_CODEGEN_UNITS: '16'
+          RUSTFLAGS: '-C opt-level=0'
+        run: |
+          cargo test --lib --no-run --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "cargo test --no-run failed: exit $LASTEXITCODE" }
+          $exe = @('target/debug/deps', 'src-tauri/target/debug/deps') |
+            Where-Object { Test-Path $_ } |
+            ForEach-Object { Get-ChildItem $_ -Filter 'antigravity_cockpit_tools_lib-*.exe' } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $exe) { throw 'lib test binary not found' }
+          # Windows 的 lib 单测二进制不带应用清单，导入 comctl32!TaskDialogIndirect 会以
+          # STATUS_ENTRYPOINT_NOT_FOUND 启动失败；外部清单文件让测试进程拿到 Common-Controls 6。
+          $manifest = @'
+          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+          <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+            <dependency>
+              <dependentAssembly>
+                <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+              </dependentAssembly>
+            </dependency>
+          </assembly>
+          '@
+          Set-Content -Path ($exe.FullName + '.manifest') -Value $manifest -Encoding UTF8
+          Push-Location src-tauri
+          try {
+            & $exe.FullName workbuddy_cross_edition_sync --nocapture
+            if ($LASTEXITCODE -ne 0) { throw "cross-edition sync tests failed: exit $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Gate 2 tsc --noEmit
+        run: npx tsc --noEmit
+
+      - name: Gate 3 npm run build
+        run: npm run build
+
+      - name: Gate 4 build exe (profile ci, frontend embedded from Gate 3)
+        env:
+          # 使用根 Cargo.toml 的 [profile.ci]（继承 release：opt-level=0、debug=0、
+          # lto=off、codegen-units=256），与上游 Windows CI 的 build-matrix 命令一致。
+          # 不能改用 RUSTFLAGS=-C opt-level=0：Cargo 会把该 opt-level 的
+          # debug-assertions 默认为 true，target 侧 tauri-utils 的 ResolvedCommand 多出
+          # referenced_by 字段，而宿主 proc-macro 生成代码没有该字段，release 编译必报
+          # E0063 missing field referenced_by。
+          CARGO_BUILD_JOBS: '4'
+        run: cargo build --locked --profile ci --features tauri/custom-protocol -p cockpit-tools --bin cockpit-tools
+
+      - name: Upload exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cockpit-tools-windows-exe
+          path: |
+            target/ci/cockpit-tools.exe
+            target/release/cockpit-tools.exe
+            src-tauri/target/release/cockpit-tools.exe
+          retention-days: 3
+          if-no-files-found: error
