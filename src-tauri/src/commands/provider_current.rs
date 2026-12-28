@@ -3,26 +3,14 @@ use tauri::AppHandle;
 
 fn resolve_provider_current_account_id(platform: &str) -> Result<Option<String>, String> {
     match platform {
-        "windsurf" => {
-            let accounts = crate::modules::windsurf_account::list_accounts();
-            Ok(crate::modules::windsurf_account::resolve_current_account_id(&accounts))
-        }
-        "kiro" => {
-            let accounts = crate::modules::kiro_account::list_accounts();
-            Ok(crate::modules::kiro_account::resolve_current_account_id(
-                &accounts,
-            ))
-        }
+        "windsurf" => Ok(crate::modules::windsurf_account::resolve_current_account_id_fast()),
+        "kiro" => Ok(crate::modules::kiro_account::resolve_current_account_id_fast()),
         "cursor" => Ok(
             crate::modules::cursor_account::resolve_current_account_id_from_local_state(),
         ),
-        "codebuddy" => {
-            let accounts = crate::modules::codebuddy_account::list_accounts();
-            Ok(crate::modules::codebuddy_account::resolve_current_account_id(&accounts))
-        }
+        "codebuddy" => Ok(crate::modules::codebuddy_account::resolve_current_account_id_fast()),
         "codebuddy_cn" | "codebuddy-cn" => {
-            let accounts = crate::modules::codebuddy_cn_account::list_accounts();
-            Ok(crate::modules::codebuddy_cn_account::resolve_current_account_id(&accounts))
+            Ok(crate::modules::codebuddy_cn_account::resolve_current_account_id_fast())
         }
         "qoder" => crate::modules::qoder_account::reconcile_current_account(),
         // The CN clients keep their state in their own stores, so the current account
@@ -31,25 +19,19 @@ fn resolve_provider_current_account_id(platform: &str) -> Result<Option<String>,
         "trae" | "trae_solo" | "trae-solo" | "trae_cn" | "trae-cn" | "trae_solo_cn"
         | "trae-solo-cn" => {
             let platform = crate::modules::trae_account::TraePlatformKind::parse(Some(platform))?;
-            let accounts = crate::modules::trae_account::list_accounts();
             Ok(
-                crate::modules::trae_account::resolve_current_account_id_for_platform(
-                    &accounts, platform,
+                crate::modules::trae_account::resolve_current_account_id_for_platform_fast(
+                    platform,
                 ),
             )
         }
         "workbuddy_ai" => crate::modules::workbuddy_ai_account::current_id(),
-        "workbuddy" => {
-            let accounts = crate::modules::workbuddy_account::list_accounts();
-            Ok(crate::modules::workbuddy_account::resolve_current_account_id(&accounts))
-        }
+        "workbuddy" => Ok(crate::modules::workbuddy_account::resolve_current_account_id_fast()),
         "minimaxcode" => {
-            let accounts = crate::modules::minimax_code_account::list_accounts();
-            Ok(crate::modules::minimax_code_account::resolve_current_account_id(&accounts))
+            Ok(crate::modules::minimax_code_account::resolve_current_account_id_fast())
         }
         "github_copilot" | "github-copilot" | "ghcp" => {
-            let accounts = crate::modules::github_copilot_account::list_accounts();
-            Ok(crate::modules::github_copilot_account::resolve_current_account_id(&accounts))
+            Ok(crate::modules::github_copilot_account::resolve_current_account_id_fast())
         }
         "zed" => Ok(crate::modules::zed_account::resolve_current_account_id()),
         other => Err(format!("不支持的平台: {}", other)),

@@ -2203,6 +2203,133 @@ fn verify_login(account: &WorkbuddyAccount, auth_file: &Path, written: &str) -> 
     Ok(())
 }
 
+fn candidate_id_matching_workbuddy_identity(
+    candidate_ids: impl IntoIterator<Item = String>,
+    incoming_uid: Option<&String>,
+    incoming_email: Option<&String>,
+) -> Option<String> {
+    for id in candidate_ids {
+        if let Some(account) = load_account(&id) {
+            if matches_workbuddy_identity(&account, incoming_uid, incoming_email) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// 当前账号解析只读索引摘要 + 本地登录态，不再整池加载账号详情。
+pub(crate) fn resolve_current_account_id_fast() -> Option<String> {
+    use crate::modules::account_query_identity::IdentitySummary;
+    let index = load_account_index_checked().ok()?;
+    let index_exists = |id: &str| index.accounts.iter().any(|summary| summary.id == id);
+    match import_payload_from_local() {
+        Ok(Some(payload)) => {
+            let incoming_uid = normalize_identity(payload.uid.as_deref());
+            let incoming_email = normalize_email_identity(Some(payload.email.as_str()));
+            let owner_candidates = index
+                .accounts
+                .iter()
+                .filter(|summary| {
+                    normalize_email_identity(Some(summary.email.as_str())) == incoming_email
+                        || summary.identity().is_some_and(|identity| {
+                            account_matches_payload_identity(
+                                identity.subject.as_ref(),
+                                identity.email.as_ref(),
+                                incoming_uid.as_ref(),
+                                incoming_email.as_ref(),
+                            )
+                        })
+                })
+                .map(|summary| summary.id.clone())
+                .collect::<Vec<_>>();
+            for id in owner_candidates {
+                if let Some(account) = load_account(&id) {
+                    if account.access_token == payload.access_token
+                        && super::provider_token_keeper::same_buddy_owner(
+                            account.uid.as_deref(),
+                            account.enterprise_id.as_deref(),
+                            payload.uid.as_deref(),
+                            payload.enterprise_id.as_deref(),
+                        )
+                    {
+                        return Some(id);
+                    }
+                }
+            }
+            let identity_candidate =
+                candidate_id_matching_workbuddy_identity(
+                    index
+                        .accounts
+                        .iter()
+                        .filter(|summary| {
+                            normalize_email_identity(Some(summary.email.as_str())) == incoming_email
+                                || summary.identity().is_some_and(|identity| {
+                                    account_matches_payload_identity(
+                                        identity.subject.as_ref(),
+                                        identity.email.as_ref(),
+                                        incoming_uid.as_ref(),
+                                        incoming_email.as_ref(),
+                                    )
+                                })
+                        })
+                        .map(|summary| summary.id.clone()),
+                    incoming_uid.as_ref(),
+                    incoming_email.as_ref(),
+                );
+            if let Some(id) = identity_candidate {
+                let account = load_account(&id)?;
+                if matches_reauthorization_target(&account, &payload) {
+                    return Some(id);
+                }
+            }
+            for seed in [incoming_uid.as_deref(), incoming_email.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                let id = format!(
+                    "workbuddy_{:x}",
+                    md5::compute(seed.to_lowercase().as_bytes())
+                );
+                if !index_exists(&id) {
+                    continue;
+                }
+                if let Some(account) = load_account(&id) {
+                    if account.access_token == payload.access_token
+                        && super::provider_token_keeper::same_buddy_owner(
+                            account.uid.as_deref(),
+                            account.enterprise_id.as_deref(),
+                            payload.uid.as_deref(),
+                            payload.enterprise_id.as_deref(),
+                        )
+                    {
+                        return Some(id);
+                    }
+                    if matches_reauthorization_target(&account, &payload) {
+                        return Some(id);
+                    }
+                }
+            }
+            return None;
+        }
+        Ok(None) => {}
+        Err(err) => logger::log_warn(&format!(
+            "[WorkBuddy Account] 读取默认客户端当前账号失败，回退内部当前账号: {}",
+            err
+        )),
+    }
+
+    crate::modules::provider_current_state::resolve_existing_current_account_id_checked(
+        "workbuddy",
+        |id| index_exists(id),
+    )
+}
+
+pub fn load_current_account_for_display() -> Option<WorkbuddyAccount> {
+    let id = resolve_current_account_id_fast()?;
+    load_account(&id)
+}
+
 pub(crate) fn resolve_current_account_id(accounts: &[WorkbuddyAccount]) -> Option<String> {
     match import_payload_from_local() {
         Ok(Some(payload)) => {

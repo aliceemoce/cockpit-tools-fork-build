@@ -393,6 +393,24 @@ pub fn current_account_id() -> Result<Option<String>, String> {
     Ok(load_index()?.current_account_id)
 }
 
+/// 当前账号展示只解析索引中的当前账号或最近账号，并只加载该条详情。
+pub fn load_current_account_for_display() -> Option<crate::models::zcode::ZcodeAccount> {
+    let index = load_index().ok()?;
+    let account_id = index
+        .current_account_id
+        .as_ref()
+        .filter(|id| index.accounts.iter().any(|summary| &summary.id == *id))
+        .cloned()
+        .or_else(|| {
+            index
+                .accounts
+                .iter()
+                .max_by_key(|summary| summary.last_used.max(summary.created_at))
+                .map(|summary| summary.id.clone())
+        })?;
+    load_account(&account_id)
+}
+
 fn platform_name() -> &'static str {
     match std::env::consts::OS {
         "macos" => "darwin",

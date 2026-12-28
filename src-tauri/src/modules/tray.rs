@@ -1344,19 +1344,25 @@ fn is_claude_desktop_account(account: &crate::models::claude::ClaudeAccount) -> 
 
 #[cfg(not(target_os = "macos"))]
 fn build_claude_display_info(lang: &str, desktop: bool) -> AccountDisplayInfo {
-    let accounts = crate::modules::claude_account::list_accounts()
-        .into_iter()
-        .filter(|account| is_claude_desktop_account(account) == desktop)
-        .collect::<Vec<_>>();
     let current_platform = if desktop {
         "claude_desktop_account"
     } else {
         "claude_code_account"
     };
-    let Some(account) = crate::modules::claude_account::resolve_current_account_for_platform(
-        current_platform,
-        &accounts,
-    ) else {
+    let tracked = crate::modules::provider_current_state::get_current_account_id(current_platform)
+        .ok()
+        .flatten();
+    let account = tracked
+        .as_deref()
+        .and_then(crate::modules::claude_account::load_account)
+        .filter(|account| is_claude_desktop_account(account) == desktop);
+    if tracked.is_some() && account.is_none() {
+        let _ = crate::modules::provider_current_state::set_current_account_id(
+            current_platform,
+            None,
+        );
+    }
+    let Some(account) = account else {
         return AccountDisplayInfo {
             account: format!("📧 {}", get_text("not_logged_in", lang)),
             quota_lines: vec!["—".to_string()],
@@ -1415,8 +1421,8 @@ fn build_claude_display_info(lang: &str, desktop: bool) -> AccountDisplayInfo {
 
 #[cfg(not(target_os = "macos"))]
 fn build_github_copilot_display_info(lang: &str) -> AccountDisplayInfo {
-    let accounts = crate::modules::github_copilot_account::list_accounts();
-    let Some(account) = resolve_github_copilot_current_account(&accounts) else {
+    let Some(account) = crate::modules::github_copilot_account::load_current_account_for_tray()
+    else {
         return AccountDisplayInfo {
             account: format!("📧 {}", get_text("not_logged_in", lang)),
             quota_lines: vec!["—".to_string()],
@@ -1468,8 +1474,7 @@ struct WindsurfCreditsSummary {
 
 #[cfg(not(target_os = "macos"))]
 fn build_windsurf_display_info(lang: &str) -> AccountDisplayInfo {
-    let accounts = crate::modules::windsurf_account::list_accounts();
-    let Some(account) = resolve_windsurf_current_account(&accounts) else {
+    let Some(account) = crate::modules::windsurf_account::load_current_account_for_display() else {
         return AccountDisplayInfo {
             account: format!("📧 {}", get_text("not_logged_in", lang)),
             quota_lines: vec!["—".to_string()],
@@ -1496,8 +1501,7 @@ fn build_windsurf_display_info(lang: &str) -> AccountDisplayInfo {
 
 #[cfg(not(target_os = "macos"))]
 fn build_kiro_display_info(lang: &str) -> AccountDisplayInfo {
-    let accounts = crate::modules::kiro_account::list_accounts();
-    let Some(account) = resolve_kiro_current_account(&accounts) else {
+    let Some(account) = crate::modules::kiro_account::load_current_account_for_display() else {
         return AccountDisplayInfo {
             account: format!("📧 {}", get_text("not_logged_in", lang)),
             quota_lines: vec!["—".to_string()],
@@ -1548,8 +1552,7 @@ fn build_kiro_display_info(lang: &str) -> AccountDisplayInfo {
 
 #[cfg(not(target_os = "macos"))]
 fn build_cursor_display_info(lang: &str) -> AccountDisplayInfo {
-    let accounts = crate::modules::cursor_account::list_accounts();
-    let Some(account) = resolve_cursor_current_account(&accounts) else {
+    let Some(account) = crate::modules::cursor_account::load_current_account_for_display() else {
         return AccountDisplayInfo {
             account: format!("📧 {}", get_text("not_logged_in", lang)),
             quota_lines: vec!["—".to_string()],
@@ -1618,15 +1621,7 @@ fn build_cursor_display_info(lang: &str) -> AccountDisplayInfo {
 
 #[cfg(not(target_os = "macos"))]
 fn build_grok_display_info(lang: &str) -> AccountDisplayInfo {
-    let accounts = crate::modules::grok_account::list_accounts_checked().unwrap_or_default();
-    let current_id = crate::modules::grok_account::current_account_id()
-        .ok()
-        .flatten();
-    let account = current_id
-        .as_deref()
-        .and_then(|id| accounts.iter().find(|account| account.id == id))
-        .or_else(|| accounts.iter().max_by_key(|account| account.last_used));
-    let Some(account) = account else {
+    let Some(account) = crate::modules::grok_account::load_current_account_for_display() else {
         return AccountDisplayInfo {
             account: format!("📧 {}", get_text("not_logged_in", lang)),
             quota_lines: vec!["—".to_string()],
@@ -1672,38 +1667,31 @@ fn build_grok_display_info(lang: &str) -> AccountDisplayInfo {
 
 #[cfg(not(target_os = "macos"))]
 fn build_codebuddy_display_info(lang: &str) -> AccountDisplayInfo {
-    let accounts = crate::modules::codebuddy_account::list_accounts();
-    build_codebuddy_family_display_info(lang, resolve_codebuddy_current_account(&accounts))
+    build_codebuddy_family_display_info(
+        lang,
+        crate::modules::codebuddy_account::load_current_account_for_display(),
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
 fn build_codebuddy_cn_display_info(lang: &str) -> AccountDisplayInfo {
-    let accounts = crate::modules::codebuddy_cn_account::list_accounts();
-    build_codebuddy_family_display_info(lang, resolve_codebuddy_cn_current_account(&accounts))
+    build_codebuddy_family_display_info(
+        lang,
+        crate::modules::codebuddy_cn_account::load_current_account_for_display(),
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
 fn build_workbuddy_display_info(lang: &str) -> AccountDisplayInfo {
-    let accounts = crate::modules::workbuddy_account::list_accounts();
-    build_workbuddy_family_display_info(lang, resolve_workbuddy_current_account(&accounts))
+    build_workbuddy_family_display_info(
+        lang,
+        crate::modules::workbuddy_account::load_current_account_for_display(),
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
 fn build_zed_display_info(lang: &str) -> AccountDisplayInfo {
-    let accounts = crate::modules::zed_account::list_accounts();
-    let current_id = crate::modules::zed_account::resolve_current_account_id();
-    let account = current_id
-        .as_deref()
-        .and_then(|id| accounts.iter().find(|item| item.id == id))
-        .cloned()
-        .or_else(|| {
-            accounts
-                .iter()
-                .max_by_key(|item| item.last_used.max(item.created_at))
-                .cloned()
-        });
-
-    let Some(account) = account else {
+    let Some(account) = crate::modules::zed_account::load_current_account_for_display() else {
         return AccountDisplayInfo {
             account: format!("📧 {}", get_text("not_logged_in", lang)),
             quota_lines: vec!["—".to_string()],
@@ -1868,8 +1856,10 @@ fn build_workbuddy_usage_status_line(
 
 #[cfg(not(target_os = "macos"))]
 fn build_minimax_code_display_info(lang: &str) -> AccountDisplayInfo {
-    let accounts = crate::modules::minimax_code_account::list_accounts();
-    build_minimax_code_family_display_info(lang, resolve_minimax_code_current_account(&accounts))
+    build_minimax_code_family_display_info(
+        lang,
+        crate::modules::minimax_code_account::load_current_account_for_display(),
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2057,16 +2047,12 @@ fn build_qoder_cn_display_info(lang: &str) -> AccountDisplayInfo {
 
 #[cfg(not(target_os = "macos"))]
 fn current_qoder_account() -> Option<crate::models::qoder::QoderAccount> {
-    let accounts = crate::modules::qoder_account::list_accounts();
-    crate::modules::qoder_account::resolve_current_account_id(&accounts)
-        .and_then(|account_id| accounts.iter().find(|item| item.id == account_id).cloned())
+    crate::modules::qoder_account::load_current_account_for_display()
 }
 
 #[cfg(not(target_os = "macos"))]
 fn current_qoder_cn_account() -> Option<crate::models::qoder::QoderAccount> {
-    let accounts = crate::modules::qoder_native::list_accounts();
-    let current = crate::modules::qoder_native::resolve_current_account_id(&accounts)?;
-    accounts.into_iter().find(|account| account.id == current)
+    crate::modules::qoder_native::load_current_account_for_display()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2210,22 +2196,7 @@ fn qoder_display_info(
 
 #[cfg(not(target_os = "macos"))]
 fn build_zcode_display_info(lang: &str) -> AccountDisplayInfo {
-    let accounts = crate::modules::zcode_account::list_accounts_checked().unwrap_or_default();
-    let current_id = crate::modules::zcode_account::current_account_id()
-        .ok()
-        .flatten();
-    let account = current_id
-        .as_deref()
-        .and_then(|id| accounts.iter().find(|item| item.id == id))
-        .cloned()
-        .or_else(|| {
-            accounts
-                .iter()
-                .max_by_key(|item| item.last_used.max(item.created_at))
-                .cloned()
-        });
-
-    let Some(account) = account else {
+    let Some(account) = crate::modules::zcode_account::load_current_account_for_display() else {
         return AccountDisplayInfo {
             account: format!("📧 {}", get_text("not_logged_in", lang)),
             quota_lines: vec!["—".to_string()],
@@ -2425,8 +2396,11 @@ fn json_first_f64(values: &[Option<f64>]) -> Option<f64> {
 
 #[cfg(not(target_os = "macos"))]
 fn build_trae_display_info(lang: &str, platform: PlatformId) -> AccountDisplayInfo {
-    let accounts = crate::modules::trae_account::list_accounts();
-    let Some(account) = resolve_trae_current_account(&accounts, platform) else {
+    let Some(account) =
+        crate::modules::trae_account::TraePlatformKind::parse(Some(platform.as_str()))
+            .ok()
+            .and_then(crate::modules::trae_account::load_current_account_for_display)
+    else {
         return AccountDisplayInfo {
             account: format!("📧 {}", get_text("not_logged_in", lang)),
             quota_lines: vec!["—".to_string()],

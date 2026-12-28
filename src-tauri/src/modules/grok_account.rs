@@ -2681,7 +2681,27 @@ pub fn current_account_id() -> Result<Option<String>, String> {
 
 pub fn accounts_index_path_string() -> Result<String, String> {
     Ok(crate::modules::provider_account_index::storage_path::<GrokAccountIndex>(&index_path()?)?
-        .to_string_lossy().into_owned())
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// 托盘当前账号展示：只读索引摘要并加载单条命中详情。
+pub fn load_current_account_for_display() -> Option<crate::models::grok::GrokAccountView> {
+    let index = load_index().ok()?;
+    let tracked = provider_current_state::get_current_account_id("grok")
+        .ok()
+        .flatten()
+        .filter(|id| index.accounts.iter().any(|summary| &summary.id == id));
+    let preferred_id = tracked.or_else(|| {
+        index
+            .accounts
+            .iter()
+            .max_by_key(|summary| summary.last_used)
+            .map(|summary| summary.id.clone())
+    });
+    let id = preferred_id?;
+    let account = load_account(&id)?;
+    (!is_known_test_fixture(&account)).then(|| crate::models::grok::GrokAccountView::from(&account))
 }
 
 fn remaining_percent_from_used_total(used: f64, total: f64) -> Option<i32> {

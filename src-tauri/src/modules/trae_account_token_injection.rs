@@ -820,6 +820,95 @@ pub(crate) fn resolve_current_account_id_for_platform(
     )
 }
 
+/// 当前账号解析只读索引摘要 + 本地登录态，不再整池加载账号详情。
+pub(crate) fn resolve_current_account_id_for_platform_fast(
+    platform: TraePlatformKind,
+) -> Option<String> {
+    let _lock = TRAE_ACCOUNT_INDEX_LOCK.lock().ok()?;
+    let index = load_account_index();
+    let summary_matches_platform = |summary: &crate::models::trae::TraeAccountSummary| -> bool {
+        if let Some(identity) = summary.identity() {
+            identity.platform == platform.provider_key()
+        } else {
+            load_account(&summary.id)
+                .is_some_and(|account| resolve_account_platform_kind(&account) == platform)
+        }
+    };
+    let summary_exists = |id: &str| -> bool {
+        index
+            .accounts
+            .iter()
+            .find(|summary| summary.id == id)
+            .is_some_and(summary_matches_platform)
+    };
+    if let Ok(Some(payload)) = read_local_trae_auth_for_platform(platform) {
+        let normalized_user_id = normalize_non_empty(payload.user_id.as_deref());
+        let normalized_email = normalize_email(Some(payload.email.as_str()));
+        if let Some(id) = index
+            .accounts
+            .iter()
+            .find(|summary| {
+                if let Some(identity) = summary.identity() {
+                    identity.platform == platform.provider_key()
+                        && matches_current_account_identity(
+                            identity.subject.as_deref(),
+                            identity.email.as_deref().unwrap_or_default(),
+                            normalized_user_id.as_deref(),
+                            normalized_email.as_deref(),
+                        )
+                } else {
+                    load_account(&summary.id).is_some_and(|account| {
+                        resolve_account_platform_kind(&account) == platform
+                            && matches_current_account_identity(
+                                account.user_id.as_deref(),
+                                &account.email,
+                                normalized_user_id.as_deref(),
+                                normalized_email.as_deref(),
+                            )
+                    })
+                }
+            })
+            .map(|summary| summary.id.clone())
+        {
+            return Some(id);
+        }
+        let identity = resolve_platform_scoped_payload_identity(platform, &payload);
+        let generated_id = format!("trae_{:x}", md5::compute(identity.as_bytes()));
+        if summary_exists(&generated_id) {
+            return Some(generated_id);
+        }
+    }
+    drop(_lock);
+    crate::modules::provider_current_state::resolve_existing_current_account_id_checked(
+        platform.provider_key(),
+        |id| {
+            let Ok(_lock) = TRAE_ACCOUNT_INDEX_LOCK.lock() else {
+                return false;
+            };
+            let index = load_account_index();
+            index
+                .accounts
+                .iter()
+                .find(|summary| summary.id == id)
+                .is_some_and(|summary| {
+                    if let Some(identity) = summary.identity() {
+                        identity.platform == platform.provider_key()
+                    } else {
+                        load_account(&summary.id).is_some_and(|account| {
+                            resolve_account_platform_kind(&account) == platform
+                        })
+                    }
+                })
+        },
+    )
+}
+
+pub fn load_current_account_for_display(platform: TraePlatformKind) -> Option<TraeAccount> {
+    let id = resolve_current_account_id_for_platform_fast(platform)?;
+    let _lock = TRAE_ACCOUNT_INDEX_LOCK.lock().ok()?;
+    load_account(&id).filter(|account| resolve_account_platform_kind(account) == platform)
+}
+
 pub(crate) fn resolve_running_account_refresh_protection_map(
     accounts: &[TraeAccount],
 ) -> BTreeMap<String, Option<PathBuf>> {

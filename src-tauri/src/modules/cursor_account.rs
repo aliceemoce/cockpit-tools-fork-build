@@ -359,6 +359,29 @@ pub fn load_account(account_id: &str) -> Option<CursorAccount> {
 /// 按邮箱定位池内账号（续杯 get-token / check-usage 用）。大小写不敏感。
 pub fn find_account_id_by_email(email: &str) -> Option<String> {
     let needle = normalize_email_identity(Some(email))?;
+    let index_hit = {
+        let _lock = CURSOR_ACCOUNT_INDEX_LOCK.lock().ok()?;
+        let index = load_account_index();
+        if index.accounts.is_empty() {
+            None
+        } else {
+            let hit = index
+                .accounts
+                .into_iter()
+                .find(|summary| {
+                    normalize_email_identity(Some(summary.email.as_str())).as_ref() == Some(&needle)
+                })
+                .map(|summary| summary.id);
+            if hit.is_some() {
+                return hit;
+            }
+            Some(())
+        }
+    };
+    if index_hit.is_some() {
+        // 索引非空但没有命中：无需为了确认“不存在”再解密全池详情。
+        return None;
+    }
     list_accounts()
         .into_iter()
         .find(|account| {
@@ -5713,8 +5736,45 @@ pub(crate) fn resolve_current_account_id(accounts: &[CursorAccount]) -> Option<S
 }
 
 pub fn resolve_current_account_id_for_refresh() -> Option<String> {
-    let accounts = list_accounts();
-    resolve_current_account_id(&accounts)
+    if let Some(id) = resolve_current_account_id_from_local_state() {
+        return Some(id);
+    }
+    let _lock = CURSOR_ACCOUNT_INDEX_LOCK.lock().ok()?;
+    load_account_index()
+        .accounts
+        .into_iter()
+        .max_by_key(|summary| summary.last_used)
+        .map(|summary| summary.id)
+}
+
+/// 托盘/当前账号展示只加载单条命中账号，不读整池详情。
+pub fn load_current_account_for_display() -> Option<CursorAccount> {
+    if let Some(id) = resolve_current_account_id_from_local_state() {
+        if let Some(account) = load_account(&id) {
+            return Some(account);
+        }
+    }
+    if let Ok(settings) = crate::modules::cursor_instance::load_default_settings() {
+        if let Some(id) = settings
+            .bind_account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if let Some(account) = load_account(id) {
+                return Some(account);
+            }
+        }
+    }
+    let fallback_id = {
+        let _lock = CURSOR_ACCOUNT_INDEX_LOCK.lock().ok()?;
+        load_account_index()
+            .accounts
+            .into_iter()
+            .max_by_key(|summary| summary.last_used)
+            .map(|summary| summary.id)
+    }?;
+    load_account(&fallback_id)
 }
 
 #[derive(Debug, Clone)]
@@ -5727,15 +5787,15 @@ pub struct CursorLocalProfileSyncResult {
 }
 
 fn find_account_for_import_payload(payload: &CursorImportPayload) -> Option<CursorAccount> {
+    let account_id = find_account_id_by_email(payload.email.as_str())?;
+    let account = load_account(&account_id)?;
+    let existing_email = normalize_email_identity(Some(account.email.as_str()));
     let incoming_email = normalize_email_identity(Some(payload.email.as_str()));
-
-    list_accounts().into_iter().find(|account| {
-        let existing_email = normalize_email_identity(Some(account.email.as_str()));
-        matches!(
-            (existing_email.as_ref(), incoming_email.as_ref()),
-            (Some(ex_email), Some(in_email)) if ex_email == in_email
-        )
-    })
+    matches!(
+        (existing_email.as_ref(), incoming_email.as_ref()),
+        (Some(ex_email), Some(in_email)) if ex_email == in_email
+    )
+    .then_some(account)
 }
 
 fn local_import_payload_matches_account(

@@ -1223,6 +1223,105 @@ pub(crate) fn resolve_current_account_id(accounts: &[WindsurfAccount]) -> Option
     })
 }
 
+fn summary_matches_local_auth_summary(
+    summary: &crate::models::windsurf::WindsurfAccountSummary,
+    local_api_key: Option<&str>,
+    local_email: Option<&str>,
+    local_login_hint: Option<&str>,
+) -> bool {
+    if let Some(identity) = summary.identity() {
+        let incoming_digest = fingerprint(local_api_key);
+        if let (Some(existing), Some(incoming)) = (
+            identity.credential_digest.as_deref(),
+            incoming_digest.as_deref(),
+        ) {
+            if existing == incoming {
+                return true;
+            }
+        }
+    }
+    if let (Some(existing), Some(incoming)) = (
+        normalize_email(summary.github_email.as_deref()),
+        local_email.map(str::to_string),
+    ) {
+        if existing == incoming {
+            return true;
+        }
+    }
+    if let Some(incoming) = local_login_hint {
+        if summary.github_login.eq_ignore_ascii_case(incoming) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 当前账号解析只读索引摘要 + 本地登录态，不再整池加载账号详情。
+pub(crate) fn resolve_current_account_id_fast() -> Option<String> {
+    let _lock = WINDSURF_ACCOUNT_INDEX_LOCK.lock().ok()?;
+    let index = load_account_index();
+    let exists = |id: &str| index.accounts.iter().any(|summary| summary.id == id);
+    if let Ok(Some(local_auth_status)) = read_local_auth_status() {
+        let local_api_key =
+            pick_string_from_object(Some(&local_auth_status), &["apiKey", "api_key"])
+                .and_then(|value| normalize_non_empty(Some(value.as_str())));
+        let local_email = pick_string_from_object(Some(&local_auth_status), &["email"])
+            .and_then(|value| normalize_email(Some(value.as_str())));
+        let local_login_hint = read_local_login_hint()
+            .and_then(|value| normalize_non_empty(Some(value.as_str())))
+            .map(|value| value.to_lowercase());
+        if let Some(id) = index
+            .accounts
+            .iter()
+            .find(|summary| {
+                summary_matches_local_auth_summary(
+                    summary,
+                    local_api_key.as_deref(),
+                    local_email.as_deref(),
+                    local_login_hint.as_deref(),
+                )
+            })
+            .map(|summary| summary.id.clone())
+        {
+            return Some(id);
+        }
+    }
+    if let Ok(settings) = crate::modules::windsurf_instance::load_default_settings() {
+        if let Some(bind_id) = settings.bind_account_id {
+            let trimmed = bind_id.trim();
+            if !trimmed.is_empty() && exists(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    drop(_lock);
+    crate::modules::provider_current_state::resolve_existing_current_account_id_checked(
+        "windsurf",
+        |id| {
+            let Ok(_lock) = WINDSURF_ACCOUNT_INDEX_LOCK.lock() else {
+                return false;
+            };
+            load_account_index().accounts.iter().any(|summary| summary.id == id)
+        },
+    )
+    .or_else(|| {
+        let _lock = WINDSURF_ACCOUNT_INDEX_LOCK.lock().ok()?;
+        load_account_index()
+            .accounts
+            .into_iter()
+            .max_by_key(|summary| summary.last_used)
+            .map(|summary| summary.id)
+    })
+}
+
+pub fn load_current_account_for_display() -> Option<WindsurfAccount> {
+    let id = resolve_current_account_id_fast()?;
+    let _lock = WINDSURF_ACCOUNT_INDEX_LOCK.lock().ok()?;
+    let mut account = load_account(&id)?;
+    merge_local_auth_status_into_account(&mut account);
+    Some(account)
+}
+
 fn display_email(account: &WindsurfAccount) -> String {
     account
         .github_email

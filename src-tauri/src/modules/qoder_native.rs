@@ -776,6 +776,18 @@ pub fn resolve_current_account_id(accounts: &[QoderAccount]) -> Option<String> {
     )
 }
 
+/// 当前账号展示只读状态指针并加载单条账号，不读取整池。
+pub fn load_current_account_for_display() -> Option<QoderAccount> {
+    let id = super::provider_current_state::get_current_account_id("qoder_cn")
+        .ok()
+        .flatten()?;
+    QoderCnAccountStore::default_store()
+        .ok()?
+        .load_account(&id)
+        .ok()
+        .flatten()
+}
+
 /// 刷新后检查 CN 账号的剩余额度。CN 存储在 core 里、看不到当前账号状态，
 /// 所以预警入口放在这个适配层。
 pub fn run_quota_alert_if_needed(

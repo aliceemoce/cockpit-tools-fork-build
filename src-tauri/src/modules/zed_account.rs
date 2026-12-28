@@ -371,16 +371,30 @@ fn load_all_stored_accounts() -> Vec<ZedStoredAccount> {
 
 pub fn resolve_current_account_id() -> Option<String> {
     let index = load_account_index();
-    let accounts = list_stored_accounts_from_index(&index);
-    if accounts.is_empty() {
-        return None;
-    }
-
     let current_id = index.current_account_id?;
-    accounts
+    index
+        .accounts
         .iter()
-        .any(|account| account.public_account.id == current_id)
+        .any(|summary| summary.id == current_id)
         .then_some(current_id)
+}
+
+/// 当前账号展示只解析索引中的当前账号或最近账号，并只加载该条详情。
+pub fn load_current_account_for_display() -> Option<crate::models::zed::ZedAccount> {
+    let index = load_account_index();
+    let account_id = index
+        .current_account_id
+        .as_ref()
+        .filter(|id| index.accounts.iter().any(|summary| &summary.id == *id))
+        .cloned()
+        .or_else(|| {
+            index
+                .accounts
+                .iter()
+                .max_by_key(|summary| summary.last_used.max(summary.created_at))
+                .map(|summary| summary.id.clone())
+        })?;
+    load_stored_account(&account_id).map(|account| account.to_public())
 }
 
 pub fn set_current_account_id(account_id: Option<&str>) -> Result<(), String> {

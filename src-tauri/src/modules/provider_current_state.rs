@@ -447,6 +447,32 @@ where
     }
 }
 
+/// 仅用索引摘要校验存在性，避免为了解析“当前账号”把整池账号详情全部解密加载。
+pub fn resolve_existing_current_account_id_checked<F>(platform: &str, exists: F) -> Option<String>
+where
+    F: FnOnce(&str) -> bool,
+{
+    let store = store().ok()?;
+    let key = normalize_platform(platform).ok()?;
+    let current_id = match store.load(key) {
+        Ok(id) => id?,
+        Err(error) => {
+            super::logger::log_warn(&format!(
+                "[CurrentAccounts] 读取平台 {key} 的当前账号失败: {error}"
+            ));
+            return None;
+        }
+    };
+    if exists(current_id.as_str()) {
+        Some(current_id)
+    } else {
+        if let Err(error) = store.write(key, None, Some(&current_id)) {
+            super::logger::log_warn(&format!("[CurrentAccounts] 清理无效账号引用失败: {error}"));
+        }
+        None
+    }
+}
+
 pub fn set_current_account_id(platform: &str, account_id: Option<&str>) -> Result<(), String> {
     let key = normalize_platform(platform)?;
     let store = store()?;

@@ -1087,6 +1087,20 @@ pub(crate) fn resolve_current_account_id(accounts: &[CodebuddyAccount]) -> Optio
     )
 }
 
+/// 当前账号解析只读索引摘要，不再整池加载账号详情。
+pub(crate) fn resolve_current_account_id_fast() -> Option<String> {
+    let index = load_account_index_checked().ok()?;
+    crate::modules::provider_current_state::resolve_existing_current_account_id_checked(
+        "codebuddy",
+        |id| index.accounts.iter().any(|summary| summary.id == id),
+    )
+}
+
+pub fn load_current_account_for_display() -> Option<CodebuddyAccount> {
+    let id = resolve_current_account_id_fast()?;
+    load_account(&id)
+}
+
 pub fn run_quota_alert_if_needed() -> Result<(), String> {
     let config = crate::modules::config::get_user_config();
     if !config.codebuddy_quota_alert_enabled {

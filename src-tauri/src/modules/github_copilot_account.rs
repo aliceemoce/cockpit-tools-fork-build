@@ -724,6 +724,41 @@ pub(crate) fn resolve_current_account_id(accounts: &[GitHubCopilotAccount]) -> O
     })
 }
 
+/// 当前账号解析只读索引摘要，不再整池加载账号详情。
+pub(crate) fn resolve_current_account_id_fast() -> Option<String> {
+    let index = load_account_index();
+    let exists = |id: &str| index.accounts.iter().any(|summary| summary.id == id);
+    if let Ok(settings) = crate::modules::github_copilot_instance::load_default_settings() {
+        if let Some(bind_id) = settings.bind_account_id {
+            let trimmed = bind_id.trim();
+            if !trimmed.is_empty() && exists(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    crate::modules::provider_current_state::resolve_existing_current_account_id_checked(
+        "github_copilot",
+        exists,
+    )
+    .or_else(|| {
+        index
+            .accounts
+            .iter()
+            .max_by_key(|summary| summary.last_used)
+            .map(|summary| summary.id.clone())
+    })
+}
+
+/// 托盘沿用历史口径：绑定 -> 当前指针 -> 最近使用，仅加载单条账号。
+pub fn load_current_account_for_tray() -> Option<GitHubCopilotAccount> {
+    let id = resolve_current_account_id_fast()?;
+    load_account(&id)
+}
+
+pub fn load_current_account_for_display() -> Option<GitHubCopilotAccount> {
+    load_current_account_for_tray()
+}
+
 fn display_email(account: &GitHubCopilotAccount) -> String {
     account
         .github_email

@@ -336,6 +336,20 @@ pub(crate) fn resolve_current_account_id(accounts: &[MinimaxCodeAccount]) -> Opt
     )
 }
 
+/// 当前账号解析只读索引摘要，不再整池加载账号详情。
+pub(crate) fn resolve_current_account_id_fast() -> Option<String> {
+    let index = load_account_index_checked().ok()?;
+    crate::modules::provider_current_state::resolve_existing_current_account_id_checked(
+        "minimaxcode",
+        |id| index.accounts.iter().any(|summary| summary.id == id),
+    )
+}
+
+pub fn load_current_account_for_display() -> Option<MinimaxCodeAccount> {
+    let id = resolve_current_account_id_fast()?;
+    load_account(&id)
+}
+
 pub fn list_accounts() -> Vec<MinimaxCodeAccount> {
     list_accounts_checked().unwrap_or_else(|error| {
         logger::log_warn(&format!("[MiniMax Code Account] {error}"));

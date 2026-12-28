@@ -1206,6 +1206,20 @@ pub(crate) fn resolve_current_account_id(accounts: &[QoderAccount]) -> Option<St
     )
 }
 
+/// 当前账号解析只读索引摘要，不再整池加载账号详情。
+pub(crate) fn resolve_current_account_id_fast() -> Option<String> {
+    let index = load_account_index();
+    crate::modules::provider_current_state::resolve_existing_current_account_id_checked(
+        "qoder",
+        |id| index.accounts.iter().any(|summary| summary.id == id),
+    )
+}
+
+pub fn load_current_account_for_display() -> Option<QoderAccount> {
+    let id = resolve_current_account_id_fast()?;
+    load_account(&id)
+}
+
 /// 记录凭据刚被写入客户端，供列表显示"当前登录"。原生适配器的切换走这里，
 /// 与 IDE 注入路径分开：那条路径改的是 state.vscdb，这条只动客户端凭据文件。
 pub fn mark_switched(account_id: &str) -> Result<(), String> {

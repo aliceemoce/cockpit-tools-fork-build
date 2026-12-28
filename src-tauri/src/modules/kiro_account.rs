@@ -1154,6 +1154,76 @@ pub(crate) fn resolve_current_account_id(accounts: &[KiroAccount]) -> Option<Str
     })
 }
 
+/// 当前账号解析只读索引摘要 + 本地登录态，不再整池加载账号详情。
+pub(crate) fn resolve_current_account_id_fast() -> Option<String> {
+    let _lock = KIRO_ACCOUNT_INDEX_LOCK.lock().ok()?;
+    let index = load_account_index();
+    let exists = |id: &str| index.accounts.iter().any(|summary| summary.id == id);
+    if let Ok(local_payload) = crate::modules::kiro_oauth::build_payload_from_local_files() {
+        let incoming_user_id = normalize_user_identity(local_payload.user_id.as_deref());
+        let incoming_email = normalize_email_identity(Some(local_payload.email.as_str()));
+        let incoming_refresh_token =
+            normalize_token_identity(local_payload.refresh_token.as_deref());
+        let incoming_digest = fingerprint(incoming_refresh_token.as_deref());
+        if let Some(id) = index
+            .accounts
+            .iter()
+            .find(|summary| {
+                if let Some(identity) = summary.identity() {
+                    account_matches_payload_identity(
+                        identity.subject.as_ref(),
+                        identity.email.as_ref(),
+                        identity.credential_digest.as_ref(),
+                        incoming_user_id.as_ref(),
+                        incoming_email.as_ref(),
+                        incoming_digest.as_ref(),
+                    )
+                } else if incoming_user_id.is_none() {
+                    normalize_email_identity(Some(summary.email.as_str())).as_ref()
+                        == incoming_email.as_ref()
+                } else {
+                    false
+                }
+            })
+            .map(|summary| summary.id.clone())
+        {
+            return Some(id);
+        }
+    }
+    if let Ok(settings) = crate::modules::kiro_instance::load_default_settings() {
+        if let Some(bind_id) = settings.bind_account_id {
+            let trimmed = bind_id.trim();
+            if !trimmed.is_empty() && exists(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    drop(_lock);
+    crate::modules::provider_current_state::resolve_existing_current_account_id_checked(
+        "kiro",
+        |id| {
+            let Ok(_lock) = KIRO_ACCOUNT_INDEX_LOCK.lock() else {
+                return false;
+            };
+            load_account_index().accounts.iter().any(|summary| summary.id == id)
+        },
+    )
+    .or_else(|| {
+        let _lock = KIRO_ACCOUNT_INDEX_LOCK.lock().ok()?;
+        load_account_index()
+            .accounts
+            .into_iter()
+            .max_by_key(|summary| summary.last_used)
+            .map(|summary| summary.id)
+    })
+}
+
+pub fn load_current_account_for_display() -> Option<KiroAccount> {
+    let id = resolve_current_account_id_fast()?;
+    let _lock = KIRO_ACCOUNT_INDEX_LOCK.lock().ok()?;
+    load_account(&id)
+}
+
 fn display_email(account: &KiroAccount) -> String {
     let trimmed = account.email.trim();
     if trimmed.is_empty() {
