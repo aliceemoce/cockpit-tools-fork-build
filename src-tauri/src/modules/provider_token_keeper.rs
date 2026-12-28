@@ -4,8 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 
@@ -325,19 +323,6 @@ fn reached_platform_refresh_limit(attempted_refreshes: usize) -> bool {
     attempted_refreshes >= TOKEN_KEEPER_MAX_REFRESHES_PER_PLATFORM
 }
 
-fn decode_jwt_exp(token: &str) -> Option<i64> {
-    let payload_base64 = token.split('.').nth(1)?;
-    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_base64).ok()?;
-    let payload: Value = serde_json::from_slice(&payload_bytes).ok()?;
-    payload.get("exp").and_then(Value::as_i64)
-}
-
-fn jwt_token_expires_soon(token: &str, skew_seconds: i64) -> bool {
-    decode_jwt_exp(token)
-        .map(|exp| exp <= now_ts() + skew_seconds)
-        .unwrap_or(true)
-}
-
 fn expires_at_seconds_due(expires_at: Option<i64>) -> bool {
     expires_at
         .map(|value| value <= now_ts() + TOKEN_REFRESH_LEAD_SECONDS)
@@ -489,46 +474,43 @@ async fn refresh_due_codex_accounts() -> bool {
 }
 
 async fn refresh_due_cursor_accounts() -> bool {
-    let (accounts, current_id) = match list_accounts_blocking("cursor", || {
-        let accounts = cursor_account::list_accounts_checked()?;
-        let current_id = cursor_account::resolve_current_account_id(&accounts);
-        Ok((accounts, current_id))
+    let candidates = match list_accounts_blocking("cursor", || {
+        cursor_account::list_token_refresh_candidates(TOKEN_REFRESH_LEAD_SECONDS)
     })
     .await
     {
-        Ok(accounts) => accounts,
+        Ok(candidates) => candidates,
         Err(err) => {
             logger::log_warn(&format!(
-                "[TokenKeeper][Cursor] 读取账号列表失败，跳过本轮保活: {}",
+                "[TokenKeeper][Cursor] 读取账号索引失败，跳过本轮保活: {}",
                 err
             ));
             return false;
         }
     };
+    let current_id = cursor_account::load_current_account_for_display().map(|account| account.id);
 
     let mut refreshed_any = false;
     let mut attempted_refreshes = 0usize;
 
-    for account in accounts {
+    for (account_id, email) in candidates {
         if reached_platform_refresh_limit(attempted_refreshes) {
             break;
         }
-        if !jwt_token_expires_soon(&account.access_token, TOKEN_REFRESH_LEAD_SECONDS) {
-            continue;
-        }
 
-        let key = format!("cursor:{}", account.id);
+        let key = format!("cursor:{}", account_id);
         if !allow_attempt(&key) {
             continue;
         }
 
         attempted_refreshes += 1;
-        match cursor_account::refresh_account_async(&account.id).await {
+        match cursor_account::refresh_account_async(&account_id).await {
             Ok(refreshed) => {
                 let updated = refreshed.account;
                 clear_attempt_backoff(&key);
                 refreshed_any = true;
                 if current_id.as_deref() == Some(updated.id.as_str()) {
+                    let account = updated.clone();
                     sync_client("cursor", move || {
                         cursor_account::sync_refreshed_session(&account)
                     })
@@ -536,14 +518,14 @@ async fn refresh_due_cursor_accounts() -> bool {
                 }
                 logger::log_info(&format!(
                     "[TokenKeeper][Cursor] Token 保活成功: account_id={}, email={}",
-                    updated.id, updated.email
+                    updated.id, email
                 ));
             }
             Err(err) => {
                 mark_attempt_failure(&key);
                 logger::log_warn(&format!(
                     "[TokenKeeper][Cursor] Token 保活失败，进入退避: account_id={}, error={}",
-                    account.id, err
+                    account_id, err
                 ));
             }
         }

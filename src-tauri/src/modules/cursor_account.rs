@@ -899,7 +899,7 @@ fn extract_auth_id_from_access_token(access_token: &str) -> Option<String> {
     normalize_non_empty(value.get("sub").and_then(|raw| raw.as_str()))
 }
 
-fn extract_access_token_exp(access_token: &str) -> Option<i64> {
+pub(crate) fn extract_access_token_exp(access_token: &str) -> Option<i64> {
     let value = decode_access_token_payload(access_token)?;
     value.get("exp").and_then(|raw| raw.as_i64())
 }
@@ -4532,12 +4532,27 @@ struct CursorRefreshTokenResponse {
 }
 
 fn build_cursor_http_client() -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(6));
+    use std::sync::{LazyLock, Mutex};
+    static CURSOR_HTTP_CLIENT_CACHE: LazyLock<Mutex<Option<(String, reqwest::Client)>>> =
+        LazyLock::new(|| Mutex::new(None));
 
     let config = crate::modules::config::get_user_config();
-    if config.global_proxy_enabled && !config.global_proxy_url.trim().is_empty() {
-        let proxy_url = config.global_proxy_url.trim();
-        if let Ok(proxy) = reqwest::Proxy::all(proxy_url) {
+    let proxy_url = if config.global_proxy_enabled && !config.global_proxy_url.trim().is_empty() {
+        config.global_proxy_url.trim().to_string()
+    } else {
+        String::new()
+    };
+    if let Ok(cache) = CURSOR_HTTP_CLIENT_CACHE.lock() {
+        if let Some((cached_proxy, client)) = cache.as_ref() {
+            if *cached_proxy == proxy_url {
+                return Ok(client.clone());
+            }
+        }
+    }
+
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(6));
+    if !proxy_url.is_empty() {
+        if let Ok(proxy) = reqwest::Proxy::all(proxy_url.as_str()) {
             builder = builder.proxy(proxy);
             logger::log_info(&format!(
                 "[Cursor Client] HTTP 客户端已启用代理: {}",
@@ -4546,9 +4561,13 @@ fn build_cursor_http_client() -> Result<reqwest::Client, String> {
         }
     }
 
-    builder
+    let client = builder
         .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))
+        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
+    if let Ok(mut cache) = CURSOR_HTTP_CLIENT_CACHE.lock() {
+        *cache = Some((proxy_url, client.clone()));
+    }
+    Ok(client)
 }
 
 fn extract_workos_user_id(jwt: &str) -> Option<String> {
@@ -5284,10 +5303,21 @@ pub async fn refresh_all_tokens(
         .collect();
 
     let mut results = Vec::with_capacity(active_accounts.len());
+    let mut pending_index_updates: Vec<CursorAccount> = Vec::new();
     for account in active_accounts {
         let id = account.id.clone();
-        let result = refresh_account_async(&id).await;
+        let result = refresh_account_async_deferred(&id).await;
+        if let Ok(refreshed) = &result {
+            pending_index_updates.push(refreshed.account.clone());
+            if pending_index_updates.len() >= 50 {
+                flush_account_index_for(&pending_index_updates);
+                pending_index_updates.clear();
+            }
+        }
         results.push((id, result));
+    }
+    if !pending_index_updates.is_empty() {
+        flush_account_index_for(&pending_index_updates);
     }
     Ok(results)
 }
@@ -5745,6 +5775,25 @@ pub fn resolve_current_account_id_for_refresh() -> Option<String> {
         .into_iter()
         .max_by_key(|summary| summary.last_used)
         .map(|summary| summary.id)
+}
+
+/// 0059：TokenKeeper 候选只读索引摘要（不读 4694 条详情、不扫整池解析当前账号）。
+/// 摘要缺 access_token_exp 的旧条目按“待核实”保留为候选；真正开始刷新时才加载单条详情。
+pub fn list_token_refresh_candidates(lead_seconds: i64) -> Result<Vec<(String, String)>, String> {
+    let _lock = CURSOR_ACCOUNT_INDEX_LOCK
+        .lock()
+        .map_err(|_| "获取 Cursor 账号锁失败".to_string())?;
+    let index = load_account_index_checked()?;
+    let now = now_ts();
+    Ok(index
+        .accounts
+        .into_iter()
+        .filter(|summary| match summary.access_token_exp {
+            Some(exp) => exp <= now + lead_seconds,
+            None => true,
+        })
+        .map(|summary| (summary.id, summary.email))
+        .collect())
 }
 
 /// 托盘/当前账号展示只加载单条命中账号，不读整池详情。

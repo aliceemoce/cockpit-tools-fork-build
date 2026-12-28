@@ -63,6 +63,8 @@ pub struct CursorAccountSummary {
     pub membership_type: Option<String>,
     pub created_at: i64,
     pub last_used: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token_exp: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +123,7 @@ impl CursorAccount {
             membership_type: self.membership_type.clone(),
             created_at: self.created_at,
             last_used: self.last_used,
+            access_token_exp: None,
         }
     }
 }
