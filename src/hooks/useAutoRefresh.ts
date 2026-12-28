@@ -49,9 +49,6 @@ import { getT3codeAccountDisplayEmail } from '../types/t3code';
 import { getZedAccountDisplayEmail } from '../types/zed';
 import * as traeService from '../services/traeService';
 import {
-  refreshAllCursorTokens,
-} from '../services/cursorService';
-import {
   CURRENT_ACCOUNT_REFRESH_PREFERENCES_CHANGED_EVENT,
   loadAccountRefreshOverrides,
   loadCurrentAccountRefreshMinutesMap,
@@ -150,12 +147,7 @@ interface PlatformRefreshDescriptor {
 
 const STARTUP_AUTO_REFRESH_SETUP_DELAY_MS = 2500;
 const AUTO_REFRESH_TICK_MS = 5_000;
-// 说明：原本为 1（单并发）。但 cursor 全量刷新要逐个刷数百账号、耗时十几分钟，
-// 单并发下会独占执行槽，把首次延迟更晚的 workbuddy/zcode/claude 等「迟到组」任务饿死，
-// 导致它们的自动刷新永远轮不到（实测 app.log 中 workbuddy 刷新记录为 0）。
-// 各 refresh_all_* command 后端各自独立、有账号索引锁，且 tray:refresh_quota 本就 Promise.all 并发调用，
-// 因此提高到 3 是安全的，可避免长时间任务阻塞其它服务。
-const AUTO_REFRESH_MAX_CONCURRENT = 3;
+const AUTO_REFRESH_MAX_CONCURRENT = 1;
 function minutesToMs(minutes: number): number {
   return minutes * 60 * 1000;
 }
@@ -237,7 +229,7 @@ export function useAutoRefresh() {
   const refreshAllKiroTokens = useKiroAccountStore((state) => state.refreshAllTokens);
   const fetchCurrentKiroAccountId = useKiroAccountStore((state) => state.fetchCurrentAccountId);
   const refreshKiroToken = useKiroAccountStore((state) => state.refreshToken);
-  const fetchCursorAccounts = useCursorAccountStore((state) => state.fetchAccounts);
+  const refreshAllCursorTokens = useCursorAccountStore((state) => state.refreshAllTokens);
   const fetchCurrentCursorAccountId = useCursorAccountStore((state) => state.fetchCurrentAccountId);
   const refreshCursorToken = useCursorAccountStore((state) => state.refreshToken);
   const refreshAllGrokTokens = useGrokAccountStore((state) => state.refreshAllTokens);
@@ -612,7 +604,6 @@ export function useAutoRefresh() {
               currentRefreshingRef: cursorCurrentRefreshingRef,
               runFullRefresh: async () => {
                 await refreshAllCursorTokens();
-                await fetchCursorAccounts();
               },
               runCurrentRefresh: async () => {
                 await runProviderCurrentRefresh(fetchCurrentCursorAccountId, refreshCursorToken);
@@ -991,7 +982,7 @@ export function useAutoRefresh() {
     fetchCurrentMinimaxCodeAccountId,
     fetchCurrentZedAccountId,
     refreshAllClaudeQuotas,
-    fetchCursorAccounts,
+    refreshAllCursorTokens,
     refreshAllGrokTokens,
     refreshAllGhcpTokens,
     refreshAllKiroTokens,

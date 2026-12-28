@@ -43,14 +43,7 @@ lazy_static::lazy_static! {
     static ref CURSOR_REFRESH_IN_FLIGHT: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
     /// 0013：本进程内已知的「零额度号」（free，plan.limit=0），仅用于状态变更日志。
     static ref CURSOR_ZERO_BUDGET_SEEN: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
-    /// 本进程内最近一次刷新尝试时间（成功/失败/transient 都记），用于最旧优先调度时给失败号冷却。
-    static ref CURSOR_REFRESH_RECENT_ATTEMPTS: Mutex<HashMap<String, i64>> = Mutex::new(HashMap::new());
 }
-
-/// 自动全量刷新每轮默认最多刷多少个（仍串行；下一轮继续挑最旧）。
-pub const CURSOR_AUTO_REFRESH_BATCH_SIZE: usize = 120;
-/// 自动全量刷新每轮墙钟上限（秒），避免一轮占满整个 interval。
-pub const CURSOR_AUTO_REFRESH_MAX_DURATION_SECS: u64 = 8 * 60;
 
 pub fn index_maintenance_completed() -> bool {
     CURSOR_INDEX_MAINTENANCE_DONE.load(Ordering::Acquire)
@@ -4788,7 +4781,6 @@ async fn fetch_usage_summary_with_client(
     let cookie = build_session_cookie(access_token)
         .ok_or_else(|| "无法从 accessToken 解析 WorkOS 用户 ID".to_string())?;
 
-    // 第一次：Cookie 方式请求
     let response = client
         .get(CURSOR_USAGE_SUMMARY_URL)
         .header("Accept", "application/json")
@@ -4801,25 +4793,6 @@ async fn fetch_usage_summary_with_client(
         .send()
         .await
         .map_err(|e| format!("请求 Cursor usage API 失败: {}", e))?;
-
-    // 若 401：第二次 Bearer Token 方式重试（对齐上游 nirvana 原版标准逻辑）
-    let response = if response.status().as_u16() == 401 {
-        logger::log_info("[Cursor Refresh] Cookie 方式返回 401，改用 Bearer Token 重试 usage-summary...");
-        client
-            .get(CURSOR_USAGE_SUMMARY_URL)
-            .header("Accept", "application/json")
-            .header("Authorization", format!("Bearer {}", access_token))
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            )
-            .header("Referer", "https://cursor.com/cn/dashboard")
-            .send()
-            .await
-            .map_err(|e| format!("Bearer 重试请求 Cursor usage API 失败: {}", e))?
-    } else {
-        response
-    };
 
     let status = response.status().as_u16();
     if status == 401 {
@@ -4878,49 +4851,10 @@ async fn refresh_account_async_once(
 
     let api_started = std::time::Instant::now();
     let access_token = account.access_token.clone();
-    let (meta_result, stripe_result, usage_result) = tokio::join!(
-        fetch_user_meta_with_client(&client, &access_token),
-        fetch_stripe_profile_with_client(&client, &access_token),
-        fetch_usage_summary_with_client(&client, &access_token),
-    );
-    let mut api_ms = api_started.elapsed().as_millis();
-
-    // 0013：JWT 的 exp 不可信——批量号 exp 未到期（实测到 2026-11），服务端却已 401。
-    // 因此 `access_token_needs_refresh` 会判「不需要刷新」，配额查询带着过期 token 直接 401，
-    // 再被当成「配额查询失败」触发换号，白白换掉本来还能用的号。
-    // 401 才是真信号：这里先刷新 access token，再用新 token 重试一次配额查询。
-    let usage_result = match &usage_result {
-        Err(err) if is_cursor_auth_quota_error(err) => {
-            let retry_started = std::time::Instant::now();
-            match refresh_account_access_token_with_client(&client, &mut account).await {
-                Ok(true) => {
-                    logger::log_info(&format!(
-                        "[Cursor Refresh] 配额 401，access token 刷新成功后重试: id={}, email={}",
-                        account.id, account.email
-                    ));
-                    let new_token = account.access_token.clone();
-                    let retried = fetch_usage_summary_with_client(&client, &new_token).await;
-                    api_ms += retry_started.elapsed().as_millis();
-                    retried
-                }
-                Ok(false) => {
-                    logger::log_info(&format!(
-                        "[Cursor Refresh] 配额 401，但账号无 refresh_token 可刷新: id={}",
-                        account.id
-                    ));
-                    usage_result
-                }
-                Err(refresh_err) => {
-                    logger::log_warn(&format!(
-                        "[Cursor Refresh] 配额 401，refresh token 刷新失败: id={}, error={}",
-                        account.id, refresh_err
-                    ));
-                    usage_result
-                }
-            }
-        }
-        _ => usage_result,
-    };
+    let meta_result = fetch_user_meta_with_client(&client, &access_token).await;
+    let stripe_result = fetch_stripe_profile_with_client(&client, &access_token).await;
+    let usage_result = fetch_usage_summary_with_client(&client, &access_token).await;
+    let api_ms = api_started.elapsed().as_millis();
 
     match meta_result {
         Ok(meta) => {
@@ -5159,139 +5093,6 @@ pub async fn current_account_quota_realtime() -> CursorCurrentQuotaSnapshot {
             }
         }
     }
-}
-
-fn mark_refresh_attempted(account_id: &str) {
-    let now = now_ts();
-    let Ok(mut map) = CURSOR_REFRESH_RECENT_ATTEMPTS.lock() else {
-        return;
-    };
-    map.insert(account_id.to_string(), now);
-    let prune_before = now.saturating_sub(6 * 60 * 60);
-    map.retain(|_, ts| *ts >= prune_before);
-}
-
-fn recent_refresh_attempt_ts(account_id: &str) -> i64 {
-    CURSOR_REFRESH_RECENT_ATTEMPTS
-        .lock()
-        .ok()
-        .and_then(|map| map.get(account_id).copied())
-        .unwrap_or(0)
-}
-
-/// 调度键越小越优先刷：从未成功拉过用量 / 用量最旧 timestamp 在前；
-/// 刚失败或刚尝试过的用尝试时间做冷却，避免死号占满每一轮（成功写盘则 usage_updated_at 变大，自然排到后面）。
-fn refresh_schedule_ts(account: &CursorAccount) -> i64 {
-    let usage = account.usage_updated_at.unwrap_or(0);
-    let err_at = account
-        .quota_query_last_error_at
-        .map(|ms| ms / 1000)
-        .unwrap_or(0);
-    let recent = recent_refresh_attempt_ts(&account.id);
-    let last_touch = recent.max(err_at).max(account.last_used);
-    if last_touch > usage {
-        last_touch
-    } else {
-        usage
-    }
-}
-
-/// 按用量新鲜度升序串行刷新（最旧优先）。
-/// `max_count`：本轮最多刷几个；`None` = 全部。
-/// `max_duration`：墙钟时限；超时提前结束，下一轮仍会挑当前最旧的。
-pub async fn refresh_tokens_stale_first(
-    max_count: Option<usize>,
-    max_duration: Option<Duration>,
-) -> Result<Vec<(String, Result<CursorRefreshResult, String>)>, String> {
-    let mut active_accounts: Vec<CursorAccount> = list_accounts()
-        .into_iter()
-        .filter(|account| !is_banned_account(account))
-        .collect();
-
-    active_accounts.sort_by(|left, right| {
-        refresh_schedule_ts(left)
-            .cmp(&refresh_schedule_ts(right))
-            .then_with(|| left.id.cmp(&right.id))
-    });
-
-    let total_active = active_accounts.len();
-    if let Some(limit) = max_count {
-        if active_accounts.len() > limit {
-            active_accounts.truncate(limit);
-        }
-    }
-
-    logger::log_info(&format!(
-        "[Cursor Refresh] 最旧优先刷新开始: active={}, this_round={}, max_count={:?}, max_duration_secs={:?}, first_id={:?}, last_id={:?}",
-        total_active,
-        active_accounts.len(),
-        max_count,
-        max_duration.map(|d| d.as_secs()),
-        active_accounts.first().map(|a| a.id.as_str()),
-        active_accounts.last().map(|a| a.id.as_str()),
-    ));
-
-    let started = std::time::Instant::now();
-    // 0012：并发刷新 + 批末统一回写索引。
-    // 旧实现逐个账号串行，且每个账号都重写一遍 4482 条索引（1.1MB），
-    // 单账号被拖到 20~40 秒，8 分钟一轮只刷得完十几个，池子永远扫不完。
-    const REFRESH_CONCURRENCY: usize = 8;
-    let mut results: Vec<(String, Result<CursorRefreshResult, String>)> =
-        Vec::with_capacity(active_accounts.len());
-    let mut pending: tokio::task::JoinSet<(String, Result<CursorRefreshResult, String>)> =
-        tokio::task::JoinSet::new();
-    let mut queue = active_accounts.into_iter();
-    let mut stop_launching = false;
-
-    loop {
-        while !stop_launching && pending.len() < REFRESH_CONCURRENCY {
-            let Some(account) = queue.next() else { break };
-            if let Some(max_dur) = max_duration {
-                if started.elapsed() >= max_dur {
-                    stop_launching = true;
-                    break;
-                }
-            }
-            let id = account.id.clone();
-            mark_refresh_attempted(&id);
-            pending.spawn(async move {
-                let result = refresh_account_async_deferred(&id).await;
-                (id, result)
-            });
-        }
-        if pending.is_empty() {
-            break;
-        }
-        match pending.join_next().await {
-            Some(joined) => match joined {
-                Ok(item) => results.push(item),
-                Err(err) => logger::log_warn(&format!(
-                    "[Cursor Refresh] 刷新任务异常: {}",
-                    err
-                )),
-            },
-            None => break,
-        }
-    }
-
-    if !pending.is_empty() {
-        pending.abort_all();
-    }
-
-    // 批末统一回写索引（一次读、一次写）
-    let flushed: Vec<CursorAccount> = results
-        .iter()
-        .filter_map(|(_, result)| result.as_ref().ok().map(|item| item.account.clone()))
-        .collect();
-    flush_account_index_for(&flushed);
-
-    logger::log_info(&format!(
-        "[Cursor Refresh] 最旧优先刷新结束: done={}, elapsed={}ms, index_flushed={}",
-        results.len(),
-        started.elapsed().as_millis(),
-        flushed.len()
-    ));
-    Ok(results)
 }
 
 pub async fn refresh_all_tokens(
