@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::models::cursor::{
     CursorAccount, CursorAccountIndex, CursorAccountListPage, CursorCurrentQuotaSnapshot,
-    CursorImportPayload,
+    CursorImportPayload, CursorSandUsage,
 };
 use crate::modules::{account, logger};
 
@@ -4488,6 +4488,7 @@ pub fn inject_to_cursor_at_path(db_path: &std::path::Path, account_id: &str) -> 
 // ---------------------------------------------------------------------------
 
 const CURSOR_USAGE_SUMMARY_URL: &str = "https://cursor.com/api/usage-summary";
+const CURSOR_SAND_USAGE_URL: &str = "https://cursor.com/api/dashboard/get-sand-usage-status";
 const CURSOR_GET_USER_META_URL: &str = "https://api2.cursor.sh/aiserver.v1.AuthService/GetUserMeta";
 const CURSOR_FULL_STRIPE_PROFILE_URL: &str = "https://api2.cursor.sh/auth/full_stripe_profile";
 const CURSOR_STRIPE_PROFILE_URL: &str = "https://api2.cursor.sh/auth/stripe_profile";
@@ -4814,6 +4815,220 @@ async fn fetch_usage_summary_with_client(
         .map_err(|e| format!("解析 Cursor usage JSON 失败: {}", e))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CursorSandUsageResponse {
+    usage_percent: Option<f64>,
+    included_limit_zero: Option<bool>,
+    has_non_zero_included_limit: Option<bool>,
+    next_reset_timestamp_utc: Option<String>,
+    sand_trial_expires_at: Option<String>,
+    sand_trial: Option<Value>,
+}
+
+impl CursorSandUsageResponse {
+    fn usage(self, now: i64) -> Result<Option<CursorSandUsage>, String> {
+        if self.included_limit_zero.is_none()
+            && self.has_non_zero_included_limit.is_none()
+            && self.sand_trial_expires_at.is_none()
+            && self.sand_trial.is_none()
+        {
+            return Err("Cursor Sand 用量响应缺少额度状态".into());
+        }
+        let timestamp = |value: Option<&str>| {
+            chrono::DateTime::parse_from_rfc3339(value?)
+                .ok()
+                .map(|date| date.timestamp())
+        };
+        let next_reset = timestamp(self.next_reset_timestamp_utc.as_deref());
+        let included = self
+            .included_limit_zero
+            .map(|zero| !zero)
+            .or(self.has_non_zero_included_limit)
+            .unwrap_or(false);
+        let trial_expiry = timestamp(self.sand_trial_expires_at.as_deref())
+            .or_else(|| self.sand_trial.filter(Value::is_object).and(next_reset));
+        let reset_at = if included {
+            next_reset
+        } else if let Some(expiry) = trial_expiry.filter(|expiry| *expiry > now) {
+            Some(expiry)
+        } else {
+            return Ok(None);
+        };
+        let percent_used = self
+            .usage_percent
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or_else(|| "Cursor Sand 用量响应缺少有效比例".to_string())?;
+        Ok(Some(CursorSandUsage {
+            percent_used,
+            reset_at,
+            stale: false,
+        }))
+    }
+}
+
+async fn fetch_sand_usage_with_client(
+    client: &reqwest::Client,
+    endpoint: &str,
+    access_token: &str,
+) -> Result<Option<CursorSandUsage>, String> {
+    let cookie = build_session_cookie(access_token)
+        .ok_or_else(|| "无法从 accessToken 解析 WorkOS 用户 ID".to_string())?;
+    let response = client
+        .post(endpoint)
+        .header("Accept", "application/json")
+        .header("Origin", "https://cursor.com")
+        .header("Cookie", cookie)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|err| format!("请求 Cursor Sand 用量失败: {}", format_reqwest_error(&err)))?;
+    let status: CursorSandUsageResponse = response
+        .json()
+        .await
+        .map_err(|err| format!("解析 Cursor Sand 用量失败: {}", format_reqwest_error(&err)))?;
+    status.usage(now_ts())
+}
+
+fn should_apply_legacy_membership_type(
+    current: Option<&str>,
+    incoming: &str,
+    stripe_paid_resolved: bool,
+) -> bool {
+    if stripe_paid_resolved {
+        return false;
+    }
+    !incoming.eq_ignore_ascii_case("free")
+        || current.is_none_or(|value| value.trim().is_empty())
+}
+
+async fn refresh_usage_snapshot(
+    client: &reqwest::Client,
+    account: &mut CursorAccount,
+    stripe_paid_resolved: bool,
+) -> Result<(), String> {
+    use super::cursor_usage::{dashboard_read, read_credits};
+    use serde_json::json;
+
+    let token = &account.access_token;
+    let (plan_result, period_usage) = tokio::join!(
+        dashboard_read(client, token, "GetPlanInfo", json!({})),
+        dashboard_read(client, token, "GetCurrentPeriodUsage", json!({})),
+    );
+    let previous = account.cursor_usage_raw.as_ref().unwrap_or(&Value::Null);
+    let plan = match &plan_result {
+        Ok(plan) => plan,
+        Err(err) => {
+            logger::log_warn(&format!("[Cursor Refresh] {err}"));
+            previous
+        }
+    };
+    let enterprise = account
+        .cursor_auth_raw
+        .as_ref()
+        .and_then(|raw| raw["isEnterprise"].as_bool())
+        == Some(true);
+    let unified = is_unified_usage(plan, account.membership_type.as_deref());
+    let (legacy_summary, sand, credits) = tokio::join!(
+        async {
+            if unified {
+                Ok(None)
+            } else {
+                fetch_usage_summary_with_client(client, token)
+                    .await
+                    .map(Some)
+            }
+        },
+        async {
+            if unified {
+                Ok(None)
+            } else {
+                fetch_sand_usage_with_client(client, CURSOR_SAND_USAGE_URL, token).await
+            }
+        },
+        async {
+            if unified && !enterprise {
+                Some(read_credits(client, token).await)
+            } else {
+                None
+            }
+        },
+    );
+    let legacy_summary = match legacy_summary {
+        Ok(summary) => summary,
+        Err(err) => {
+            logger::log_warn(&format!("[Cursor Refresh] 旧版用量详情拉取失败: {err}"));
+            None
+        }
+    };
+    let legacy_summary = legacy_summary.filter(Value::is_object);
+    let mut usage = match (period_usage, legacy_summary.as_ref()) {
+        (Ok(usage), _) => usage,
+        (Err(err), Some(summary)) => {
+            logger::log_warn(&format!("[Cursor Refresh] 使用旧版用量数据: {err}"));
+            summary.clone()
+        }
+        (Err(err), None) => return Err(err),
+    };
+    if let Some(summary) = &legacy_summary {
+        if let Some(mt) = summary["membershipType"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+        {
+            if should_apply_legacy_membership_type(
+                account.membership_type.as_deref(),
+                mt,
+                stripe_paid_resolved,
+            ) {
+                account.membership_type = Some(mt.to_string());
+            }
+        }
+        // Preserve the legacy personal/team spending settings alongside the
+        // desktop's included usage. The client response has no enabled flag.
+        for key in [
+            "individualUsage",
+            "individual_usage",
+            "teamUsage",
+            "team_usage",
+            "limitType",
+            "limit_type",
+            "isUnlimited",
+            "is_unlimited",
+            "unifiedIncludedUsage",
+            "unified_included_usage",
+            "includedUsagePeriod",
+            "included_usage_period",
+            "includedUsageResetsAt",
+            "included_usage_resets_at",
+        ] {
+            if let Some(value) = summary.get(key) {
+                usage[key] = value.clone();
+            }
+        }
+    }
+    if let Some(info) = plan.get("planInfo").filter(|info| info.is_object()) {
+        usage["planInfo"] = info.clone();
+    }
+    if let Some(merged) = plan["isMerged"].as_bool() {
+        usage["isMerged"] = json!(merged && !enterprise);
+    }
+    if let Some(credits) = credits {
+        usage["credits"] = credits;
+    }
+    match sand {
+        Ok(usage) => account.sand_usage = usage,
+        Err(err) => {
+            if let Some(usage) = &mut account.sand_usage {
+                usage.stale = true;
+            }
+            logger::log_warn(&format!("[Cursor Refresh] Sand 用量拉取失败: {err}"));
+        }
+    }
+    account.cursor_usage_raw = Some(usage);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Refresh (updates our own account storage + fetches usage from official APIs)
 // ---------------------------------------------------------------------------
@@ -4853,8 +5068,6 @@ async fn refresh_account_async_once(
     let access_token = account.access_token.clone();
     let meta_result = fetch_user_meta_with_client(&client, &access_token).await;
     let stripe_result = fetch_stripe_profile_with_client(&client, &access_token).await;
-    let usage_result = fetch_usage_summary_with_client(&client, &access_token).await;
-    let api_ms = api_started.elapsed().as_millis();
 
     match meta_result {
         Ok(meta) => {
@@ -4883,9 +5096,11 @@ async fn refresh_account_async_once(
         }
     }
 
+    let mut stripe_paid_resolved = false;
     match stripe_result {
         Ok(Some(profile)) => {
             if let Some(membership_type) = resolve_membership_from_stripe_profile(&profile) {
+                stripe_paid_resolved = !membership_type.eq_ignore_ascii_case("free");
                 account.membership_type = Some(membership_type.clone());
                 upsert_cursor_auth_raw_string(
                     &mut account,
@@ -4930,21 +5145,12 @@ async fn refresh_account_async_once(
         }
     }
 
-    let mut usage_refreshed = false;
+    let usage_result = refresh_usage_snapshot(&client, &mut account, stripe_paid_resolved).await;
+    let usage_refreshed = usage_result.is_ok();
     match usage_result {
-        Ok(usage) => {
-            if let Some(mt) = usage.get("membershipType").and_then(|v| v.as_str()) {
-                if !mt.is_empty() {
-                    account.membership_type = Some(mt.to_string());
-                }
-            }
-            // 去掉过度保护：本次是真实拉取成功（Ok），API 回什么就写什么，
-            // 包括真的 0%。原 merge_usage_preserving_nonzero_history 会以「防闲置号假 0%」
-            // 为由拒绝写入，导致用户刷新后额度永远是旧值（拿不到真实额度）。
-            account.cursor_usage_raw = Some(usage);
+        Ok(()) => {
             account.quota_query_last_error = None;
             account.quota_query_last_error_at = None;
-            usage_refreshed = true;
             logger::log_info(&format!(
                 "[Cursor Refresh] API 配额拉取成功: id={}",
                 account.id
@@ -4962,6 +5168,7 @@ async fn refresh_account_async_once(
             }
         }
     }
+    let api_ms = api_started.elapsed().as_millis();
 
     let refreshed_at = now_ts();
     if usage_refreshed {
