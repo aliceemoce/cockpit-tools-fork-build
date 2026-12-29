@@ -5702,11 +5702,29 @@ pub fn resolve_current_account_id_from_local_state() -> Option<String> {
         }
     }
 
-    // 3) 本地态缺失或未命中：回退到既有「记录的当前 id ∩ 现有账号 id」校验，同样不读详情文件
+    // 3) 本地默认实例绑定的账号（若有）
+    if let Ok(settings) = crate::modules::cursor_instance::load_default_settings() {
+        if let Some(bind_id) = settings.bind_account_id {
+            let trimmed = bind_id.trim();
+            if !trimmed.is_empty() && index.accounts.iter().any(|summary| summary.id == trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    // 4) 记录的当前 id ∩ 现有账号 id 校验；仍不读详情文件
     crate::modules::provider_current_state::resolve_existing_current_account_id(
         "cursor",
         index.accounts.iter().map(|summary| summary.id.as_str()),
     )
+    // 5) 与 upstream v1.7.1 一致：记录不可用时回退到最近使用的账号（索引摘要，不读详情）
+    .or_else(|| {
+        index
+            .accounts
+            .iter()
+            .max_by_key(|summary| summary.last_used)
+            .map(|summary| summary.id.clone())
+    })
 }
 
 pub(crate) fn resolve_current_account_id(accounts: &[CursorAccount]) -> Option<String> {
