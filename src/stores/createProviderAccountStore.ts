@@ -51,6 +51,11 @@ type ProviderStoreOptions = {
   platformId: PlatformId;
   currentAccountIdKey?: string;
   resolveCurrentAccountId?: () => Promise<string | null>;
+  /**
+   * 账号列表尚未加载到内存时（例如 Cursor 分页页签），仍允许调用后端快速解析当前账号，
+   * 避免当前账号定时刷新因为 store.accounts 为空而直接跳过。
+   */
+  resolveCurrentAccountIdWhenEmpty?: boolean;
   /** 后端可能合法返回 null（如关闭「切号同步官方登录」），允许清空当前账号。 */
   acceptEmptyCurrentAccountId?: boolean;
   persistCurrentAccountId?: boolean;
@@ -236,6 +241,29 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
         const accounts = get().accounts;
 
         if (accounts.length === 0) {
+          if (
+            options?.resolveCurrentAccountIdWhenEmpty &&
+            typeof options.resolveCurrentAccountId === 'function'
+          ) {
+            try {
+              const resolvedAccountId = await options.resolveCurrentAccountId();
+              if (requestId !== fetchCurrentAccountSeq) {
+                return get().currentAccountId;
+              }
+              const currentAccountId = resolvedAccountId ?? null;
+              set({ currentAccountId });
+              persistCurrentAccountId(currentAccountId);
+              return currentAccountId;
+            } catch (error) {
+              if (requestId !== fetchCurrentAccountSeq) {
+                return get().currentAccountId;
+              }
+              console.error(
+                `[Provider Store] Failed to resolve current account for ${cacheKey}:`,
+                error,
+              );
+            }
+          }
           set({ currentAccountId: null });
           persistCurrentAccountId(null);
           return null;
