@@ -5033,11 +5033,38 @@ async fn refresh_usage_snapshot(
 // Refresh (updates our own account storage + fetches usage from official APIs)
 // ---------------------------------------------------------------------------
 
+fn cursor_refresh_token_can_refresh(account: &CursorAccount) -> bool {
+    let Some(refresh_token) = account
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    let refresh_jwt = refresh_token
+        .split_once("::")
+        .map(|(_, jwt)| jwt)
+        .unwrap_or(refresh_token)
+        .trim();
+    let access_token = account.access_token.trim();
+    !access_token.is_empty() && refresh_jwt != access_token
+}
+
+fn is_cursor_unrefreshable_token_error(message: &str) -> bool {
+    message.contains("缺少可用的刷新令牌")
+}
+
 async fn refresh_account_async_once(
     account_id: &str,
     defer_index_write: bool,
 ) -> Result<CursorRefreshResult, String> {
     let existing = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
+    if access_token_needs_refresh(&existing.access_token)
+        && !cursor_refresh_token_can_refresh(&existing)
+    {
+        return Err("登录会话已过期，且缺少可用的刷新令牌，请重新登录或导入账号".to_string());
+    }
     logger::log_info(&format!(
         "[Cursor Refresh] 开始刷新账号: id={}, email={}",
         existing.id, existing.email
@@ -5218,7 +5245,9 @@ pub async fn refresh_account_async_with_options(
 ) -> Result<CursorRefreshResult, String> {
     let result = refresh_account_async_once(account_id, defer_index_write).await;
     if let Err(err) = &result {
-        if !is_cursor_transient_quota_error(err) {
+        if !is_cursor_transient_quota_error(err)
+            && !is_cursor_unrefreshable_token_error(err)
+        {
             persist_quota_query_error(account_id, err);
         }
     }
