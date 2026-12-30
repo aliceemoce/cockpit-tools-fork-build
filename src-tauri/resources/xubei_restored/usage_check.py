@@ -397,24 +397,31 @@ def evaluate_usage(
     total_f = _f(total_pct)
     api_f = _f(api_pct)
 
-    # 自动换号口径：与 Auto 模式 auto 一致
-    percent = auto_f
-    wall_percent = total_f if total_f is not None else api_f
+    # [2026-12-30 对齐官方管家 quota_audit 实测口径]
+    # 官方管家日志按 total_cost_cents / cents_full(displayThreshold) 判额度：
+    # d5a8 totalSpend=105、displayThreshold=200 => consumed 52.5%，
+    # usage_full=false、should_switch=false；autoPercentUsed=100 仅为 Auto 子桶指标，
+    # 不能覆盖 total 仍剩 47.5% 的事实。仅 total 缺失时回退旧的 auto/bucket 口径。
+    percent = total_f if total_f is not None else auto_f
+    wall_percent = total_f
 
-    # 判断逻辑
-    at_or_over_thr = auto_f is not None and auto_f >= thr
-    full = bucket_exhausted or (auto_f is not None and auto_f >= 100.0)
-    should = bool(full or at_or_over_thr)
+    if total_f is not None:
+        full = total_f >= 100.0
+        should = bool(full or total_f >= thr)
+    else:
+        full = bucket_exhausted or (auto_f is not None and auto_f >= 100.0)
+        at_or_over_thr = auto_f is not None and auto_f >= thr
+        should = bool(full or at_or_over_thr)
 
     # 状态标签
     status = "ok"
-    if bucket_exhausted:
+    if total_f is None and bucket_exhausted:
         status = "bucket_exhausted"
     elif full:
         status = "usage_full"
     elif should:
         status = "over_threshold"
-    elif auto_f is None:
+    elif percent is None:
         status = "no_percent"
 
     return {

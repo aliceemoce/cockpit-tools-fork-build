@@ -5515,30 +5515,25 @@ fn cursor_switch_remaining_percent_from_usage(account: &CursorAccount) -> Option
     if has_quota_query_failed(account) {
         return None;
     }
-    // [0022 对齐管家] 判定口径以管家(续杯管家)为准：
-    //   管家以 autoPercentUsed(Agent 池) 为判定主字段，90% 即提前降级、100% 判满永不入选；
-    //   本机取数接口(usage-summary)无 autoBucketModels，以 auto>=100 近似满额。
-    //   2026-09-23 曾据 20 号实测「Agent 满 100、总/接口没满仍能聊」刻意排除 auto，
-    //   主人判定「做成管家」覆盖该结论——故 auto 纳入 worst，auto=100 一律视为用尽剔除。
+    // [2026-12-30 对齐官方管家日志] 管家 `quota_audit` 实际按总费用口径判定可用额度：
+    //   cents_metric=total_cost_cents，cents_full=displayThreshold，consumed_pct=totalSpend/cents_full，
+    //   实测 d5a8: totalSpend=105 / displayThreshold=200 => consumed 52.5%，usage_full=false、should_switch=false。
+    //   autoPercentUsed=100 只是 Auto 子桶指标，不能把 total 还剩 47.5% 的账号判为用尽。
+    // 仅在 total 字段缺失时才回退 auto/api 的 worst。
     let usage = read_usage_percent(account);
-    let total_used = usage.total_used?;
-    let api_used = usage.api_used.unwrap_or(0);
-    let auto_used = usage.auto_used.unwrap_or(0);
-    // worst 取 总用量 / 接口用量 / Agent 用量 三者最大值：
-    //   - auto=100 → remaining=0，在 pick 里被剔除（对齐管家「满额永不入选」）；
-    //   - 高 auto(如 95) → remaining 低，进 good 池不再进 full 池，实现 90% 提前降级。
-    let worst = total_used.max(api_used).max(auto_used);
-    if worst <= 0 {
+    let used = usage
+        .total_used
+        .unwrap_or_else(|| usage.auto_used.unwrap_or(0).max(usage.api_used.unwrap_or(0)));
+    if used <= 0 {
         // 0 用量≠不能用：有真实套餐上限(limit>0)的付费号，0% 用量即 100% 满额可切；
         // 仅 free/limit=0 号(0013 回归)0 用量才视为无额度不可切。
-        // 修复：原直接 return Some(0) 会把「付费零用量」号误判为用尽，致 paid_zero_used 测试红。
         return if has_effective_plan_budget(account) {
             Some(100)
         } else {
             Some(0)
         };
     }
-    Some(100 - worst.clamp(0, 100))
+    Some(100 - used.clamp(0, 100))
 }
 
 /// pick 降级用：忽略 quota_query_last_error（暂时性失败），只看磁盘 usage 数据估算剩余。
@@ -5684,20 +5679,20 @@ fn cursor_account_access_token_usable(account: &CursorAccount) -> bool {
 pub fn resolve_current_account_id_from_local_state() -> Option<String> {
     let local_payload = read_local_cursor_auth().ok().flatten();
 
-    let (candidates, max_last_used) = {
-        let _lock = CURSOR_ACCOUNT_INDEX_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let index = load_account_index();
-
-        if let Some(payload) = local_payload.as_ref() {
+    if let Some(payload) = local_payload.as_ref() {
+        let auth_id = payload
+            .auth_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let email = normalize_email_identity(Some(payload.email.as_str()));
+        if auth_id.is_some() || email.is_some() {
+            let _lock = CURSOR_ACCOUNT_INDEX_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let index = load_account_index();
             // 1) 以 Cursor 本地 authId 精确匹配
-            if let Some(auth_id) = payload
-                .auth_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
+            if let Some(auth_id) = auth_id {
                 if let Some(hit) = index
                     .accounts
                     .iter()
@@ -5707,7 +5702,7 @@ pub fn resolve_current_account_id_from_local_state() -> Option<String> {
                 }
             }
             // 2) 再以本地邮箱（规范化）匹配
-            if let Some(email) = normalize_email_identity(Some(payload.email.as_str())) {
+            if let Some(email) = email {
                 if let Some(hit) = index.accounts.iter().find(|summary| {
                     normalize_email_identity(Some(summary.email.as_str()))
                         .map(|candidate| candidate == email)
@@ -5717,46 +5712,35 @@ pub fn resolve_current_account_id_from_local_state() -> Option<String> {
                 }
             }
         }
+    }
 
-        // 3) 显式当前账号候选（按原语义顺序）：默认实例绑定、当前状态记录、旧 JSON 当前记录。
-        // 候选只做存在性校验；是否可用在锁外按单条详情校验。
-        let mut candidates: Vec<String> = Vec::new();
-        if let Ok(settings) = crate::modules::cursor_instance::load_default_settings() {
-            if let Some(bind_id) = settings.bind_account_id {
-                let trimmed = bind_id.trim();
-                if !trimmed.is_empty() && index.accounts.iter().any(|summary| summary.id == trimmed)
-                {
-                    candidates.push(trimmed.to_string());
-                }
-            }
+    // 3) 仅按显式当前账号候选（默认实例绑定、当前状态记录、旧 JSON 当前记录）解析，
+    //    不再读取 4694 条账号索引或账号详情池；候选存在性按单条详情文件校验。
+    let mut raw_candidates: Vec<String> = Vec::new();
+    if let Ok(settings) = crate::modules::cursor_instance::load_default_settings() {
+        if let Some(bind_id) = settings.bind_account_id {
+            raw_candidates.push(bind_id);
         }
-        if let Some(id) =
-            crate::modules::provider_current_state::resolve_existing_current_account_id(
-                "cursor",
-                index.accounts.iter().map(|summary| summary.id.as_str()),
-            )
-        {
-            if !candidates.contains(&id) {
-                candidates.push(id);
-            }
-        }
-        if let Some(id) =
-            crate::modules::provider_current_state::load_legacy_current_account_id("cursor")
-        {
-            if !candidates.contains(&id) && index.accounts.iter().any(|summary| summary.id == id) {
-                candidates.push(id);
-            }
-        }
-        let max_last_used = index
-            .accounts
-            .iter()
-            .max_by_key(|summary| summary.last_used)
-            .map(|summary| summary.id.clone());
-        (candidates, max_last_used)
-    };
+    }
+    if let Some(id) = crate::modules::provider_current_state::get_current_account_id("cursor")
+        .ok()
+        .flatten()
+    {
+        raw_candidates.push(id);
+    }
+    if let Some(id) = crate::modules::provider_current_state::load_legacy_current_account_id("cursor") {
+        raw_candidates.push(id);
+    }
 
-    // 4) 逐个校验显式候选：跳过已过期的访问令牌（例如真实数据里过期绑定账号），
-    //    最多加载候选数量条详情（常量级，不扫描 4694 条账号）。
+    let mut candidates: Vec<String> = Vec::new();
+    for raw in raw_candidates {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !candidates.iter().any(|item| item == trimmed) {
+            candidates.push(trimmed.to_string());
+        }
+    }
+
+    // 4) 逐个校验显式候选：只加载候选自身的单条详情，跳过已过期的访问令牌。
     for id in &candidates {
         if let Some(account) = load_account(id) {
             if cursor_account_access_token_usable(&account) {
@@ -5764,8 +5748,11 @@ pub fn resolve_current_account_id_from_local_state() -> Option<String> {
             }
         }
     }
-    // 5) 与 upstream v1.7.1 一致的回退：首个存在的显式候选，否则最近使用账号。
-    candidates.into_iter().next().or(max_last_used)
+    // 5) 无可用令牌时回退到首个存在的显式候选；没有显式候选就返回 None，
+    //    不再用 max(last_used) 读取整池索引兜底。
+    candidates
+        .into_iter()
+        .find(|id| load_account(id).is_some())
 }
 
 pub(crate) fn resolve_current_account_id(accounts: &[CursorAccount]) -> Option<String> {
@@ -5852,15 +5839,7 @@ pub(crate) fn resolve_current_account_id(accounts: &[CursorAccount]) -> Option<S
 }
 
 pub fn resolve_current_account_id_for_refresh() -> Option<String> {
-    if let Some(id) = resolve_current_account_id_from_local_state() {
-        return Some(id);
-    }
-    let _lock = CURSOR_ACCOUNT_INDEX_LOCK.lock().ok()?;
-    load_account_index()
-        .accounts
-        .into_iter()
-        .max_by_key(|summary| summary.last_used)
-        .map(|summary| summary.id)
+    resolve_current_account_id_from_local_state()
 }
 
 /// 0059：TokenKeeper 候选只读索引摘要（不读 4694 条详情、不扫整池解析当前账号）。
@@ -6416,9 +6395,29 @@ mod cursor_overview_pick_tests {
     }
 
     #[test]
-    fn remaining_percent_matches_ui_max_used() {
+    fn remaining_percent_uses_official_total_metric() {
+        // 2026-12-30：官方管家 quota_audit 按 total 口径（totalPercentUsed / totalCostCents），
+        // auto=100 仅子桶指标，total=79 时剩余 21%，不能再被 auto 判成 0。
         let account = account_with_usage("a", 79, 100);
-        assert_eq!(cursor_overview_remaining_percent(&account), Some(0));
+        assert_eq!(cursor_overview_remaining_percent(&account), Some(21));
+    }
+
+    #[test]
+    fn d5a8_like_usage_remains_usable() {
+        // d5a8 实测：totalPercentUsed=52.5（clamp_percent 四舍五入 53）、autoPercentUsed=100
+        // => 官方口径剩余 47%。
+        let mut account = account_with_usage("d5a8-52.5", 52, 100);
+        account.cursor_usage_raw = Some(serde_json::json!({
+            "individualUsage": {
+                "plan": {
+                    "totalPercentUsed": 52.5,
+                    "autoPercentUsed": 100,
+                    "apiPercentUsed": 0,
+                    "limit": 20000
+                }
+            }
+        }));
+        assert_eq!(cursor_overview_remaining_percent(&account), Some(47));
     }
 
     #[test]
@@ -6551,10 +6550,10 @@ mod cursor_rotation_pick_tests {
     }
 
     #[test]
-    fn remaining_percent_matches_ui_max_used() {
+    fn remaining_percent_uses_official_total_metric_for_switch() {
         let account = account_with_usage("a", 79, 100);
-        assert_eq!(cursor_switch_remaining_percent(&account), Some(0));
-        assert!(is_cursor_quota_exhausted_for_switch(&account));
+        assert_eq!(cursor_switch_remaining_percent(&account), Some(21));
+        assert!(!is_cursor_quota_exhausted_for_switch(&account));
     }
 
     #[test]
@@ -6565,7 +6564,7 @@ mod cursor_rotation_pick_tests {
     }
 
     #[test]
-    fn total_full_api_open_with_probe_ok_uses_api_remaining() {
+    fn total_full_with_probe_ok_still_uses_official_total_exhausted() {
         let mut account = account_with_usage_dims("probed", 100, 100, Some(0));
         account.chat_probe = Some(crate::models::cursor::CursorChatProbe {
             outcome: "ok".into(),
@@ -6575,8 +6574,8 @@ mod cursor_rotation_pick_tests {
             status_email: None,
             request_id: None,
         });
-        assert_eq!(cursor_switch_remaining_percent(&account), Some(100));
-        assert!(!is_cursor_quota_exhausted_for_switch(&account));
+        assert_eq!(cursor_switch_remaining_percent(&account), Some(0));
+        assert!(is_cursor_quota_exhausted_for_switch(&account));
     }
 
     #[test]

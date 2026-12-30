@@ -1251,14 +1251,20 @@ async fn tick_runtime_auto_switch(app: &AppHandle) {
             store.default_settings.last_pid,
             Some(default_dir_str.as_ref()),
         );
-        let default_bind_id = store
-            .default_settings
-            .bind_account_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| value.to_string())
-            .or_else(|| modules::cursor_account::resolve_current_account_id_from_local_state());
+        // [2026-12-30] 自动换号判定的对象必须与当前账号解析一致：
+        // 默认实例绑定可能停留在过期账号（真实数据为 cursor_801a...），先用
+        // resolve_current_account_id_from_local_state 解析显式候选中的有效账号（d5a8），
+        // 解析不到才回退实例绑定。
+        let default_bind_id = modules::cursor_account::resolve_current_account_id_from_local_state()
+            .or_else(|| {
+                store
+                    .default_settings
+                    .bind_account_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| value.to_string())
+            });
         Ok(default_bind_id.map(|id| (id, default_pid)))
     })
     .await
