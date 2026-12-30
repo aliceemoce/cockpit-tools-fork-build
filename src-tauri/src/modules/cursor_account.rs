@@ -5097,28 +5097,6 @@ fn cursor_refresh_token_candidates(account: &CursorAccount) -> Vec<String> {
     candidates
 }
 
-fn cursor_refresh_token_can_refresh(account: &CursorAccount) -> bool {
-    let access_token = account.access_token.trim();
-    let now = now_ts();
-    for token in cursor_refresh_token_candidates(account) {
-        if let Some(payload) = decode_access_token_payload(&token) {
-            if let Some(exp) = payload.get("exp").and_then(|value| value.as_i64()) {
-                if exp > now + 60 {
-                    return true;
-                }
-                continue;
-            }
-        }
-        // opaque refresh token 无法从本地解析到期时间，必须交给服务端判断；
-        // 但若它只是 access token 的复制且 access 已过期，则无需重复请求。
-        if token == access_token && access_token_needs_refresh(access_token) {
-            continue;
-        }
-        return true;
-    }
-    false
-}
-
 fn is_cursor_unrefreshable_token_error(message: &str) -> bool {
     message.contains("缺少可用的刷新令牌")
 }
@@ -5128,11 +5106,6 @@ async fn refresh_account_async_once(
     defer_index_write: bool,
 ) -> Result<CursorRefreshResult, String> {
     let existing = load_account(account_id).ok_or_else(|| "账号不存在".to_string())?;
-    if access_token_needs_refresh(&existing.access_token)
-        && !cursor_refresh_token_can_refresh(&existing)
-    {
-        return Err("登录会话已过期，且缺少可用的刷新令牌，请重新登录或导入账号".to_string());
-    }
     logger::log_info(&format!(
         "[Cursor Refresh] 开始刷新账号: id={}, email={}",
         existing.id, existing.email
