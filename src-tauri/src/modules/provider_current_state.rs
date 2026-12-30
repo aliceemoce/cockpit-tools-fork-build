@@ -422,6 +422,28 @@ pub fn get_current_account_id(platform: &str) -> Result<Option<String>, String> 
     store()?.load(key)
 }
 
+/// 只读旧当前账号映射（`provider_current_accounts.json` 及其备份）。
+///
+/// SQLite 迁移完成后以 SQLite 为准；该函数只作为“显式当前账号候选”的补充来源，
+/// 不写库、不扫描账号池。
+pub(crate) fn load_legacy_current_account_id(platform: &str) -> Option<String> {
+    let key = normalize_platform(platform).ok()?;
+    let root = super::account::get_data_dir().ok()?;
+    for file_name in [LEGACY_FILE, "provider_current_accounts.json.bak"] {
+        let Ok(Some(snapshot)) = read_snapshot(&root.join(file_name)) else {
+            continue;
+        };
+        if let Some(id) = snapshot
+            .current_accounts
+            .get(key)
+            .and_then(|value| normalize_id(Some(value)))
+        {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
 pub fn resolve_existing_current_account_id<'a, I>(platform: &str, existing_ids: I) -> Option<String>
 where
     I: IntoIterator<Item = &'a str>,

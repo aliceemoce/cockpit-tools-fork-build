@@ -5655,6 +5655,21 @@ fn normalize_quota_alert_threshold(value: i32) -> i32 {
     value.clamp(0, 100)
 }
 
+/// 候选账号的访问令牌是否仍可用于配额刷新。
+/// 仅在显式候选（绑定/当前记录/旧 JSON）之间校验，最多加载常量条详情。
+fn cursor_account_access_token_usable(account: &CursorAccount) -> bool {
+    let raw = account.access_token.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let token = raw.rsplit("::").next().unwrap_or(raw).trim();
+    match extract_access_token_exp(token) {
+        Some(exp) => exp > now_ts() + 30,
+        // 非 JWT 令牌无法本地判断到期，保持可用，交给实际接口返回结果。
+        None => true,
+    }
+}
+
 /// 从 Cursor 本地登录态解析「当前账号」在账号库里的 id（用户 2026-09-17 指令）。
 ///
 /// 为什么不再用 `list_accounts()`：那条路径会无条件调用 `normalize_account_index()`，
@@ -5662,69 +5677,95 @@ fn normalize_quota_alert_threshold(value: i32) -> i32 {
 /// `CURSOR_ACCOUNT_INDEX_LOCK`（实测等锁 41783 / 48471 / 75870 ms），
 /// 期间把同期的列表首屏请求 `list_accounts_page_for_ui` 一并堵死。
 ///
-/// 本函数只做两件轻量事：
-/// 1. `read_local_cursor_auth()` 读 Cursor `state.vscdb` 的 `cursorAuth/cachedEmail` 与 `cursorAuth/authId`；
-/// 2. 在账号索引 summary（自带 `email` / `auth_id`）里匹配，只读 1.1MB 索引。
-/// 不调用 `load_account()`、不扫账号目录，因此不会长时间持锁。
+/// 本函数只做轻量事：
+/// 1. `read_local_cursor_auth()` 读 Cursor `state.vscdb` 的登录态，在账号索引 summary 匹配；
+/// 2. 未命中时按「默认实例绑定 → 当前状态记录 → 旧 JSON 当前记录」收集显式候选，
+///    仅对候选单条校验访问令牌是否过期，不扫账号目录、不读整池详情。
 pub fn resolve_current_account_id_from_local_state() -> Option<String> {
     let local_payload = read_local_cursor_auth().ok().flatten();
 
-    let _lock = CURSOR_ACCOUNT_INDEX_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let index = load_account_index();
+    let (candidates, max_last_used) = {
+        let _lock = CURSOR_ACCOUNT_INDEX_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = load_account_index();
 
-    if let Some(payload) = local_payload.as_ref() {
-        // 1) 以 Cursor 本地 authId 精确匹配
-        if let Some(auth_id) = payload
-            .auth_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            if let Some(hit) = index
-                .accounts
-                .iter()
-                .find(|summary| summary.auth_id.as_deref().map(str::trim) == Some(auth_id))
+        if let Some(payload) = local_payload.as_ref() {
+            // 1) 以 Cursor 本地 authId 精确匹配
+            if let Some(auth_id) = payload
+                .auth_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
             {
-                return Some(hit.id.clone());
+                if let Some(hit) = index
+                    .accounts
+                    .iter()
+                    .find(|summary| summary.auth_id.as_deref().map(str::trim) == Some(auth_id))
+                {
+                    return Some(hit.id.clone());
+                }
+            }
+            // 2) 再以本地邮箱（规范化）匹配
+            if let Some(email) = normalize_email_identity(Some(payload.email.as_str())) {
+                if let Some(hit) = index.accounts.iter().find(|summary| {
+                    normalize_email_identity(Some(summary.email.as_str()))
+                        .map(|candidate| candidate == email)
+                        .unwrap_or(false)
+                }) {
+                    return Some(hit.id.clone());
+                }
             }
         }
-        // 2) 再以本地邮箱（规范化）匹配
-        if let Some(email) = normalize_email_identity(Some(payload.email.as_str())) {
-            if let Some(hit) = index.accounts.iter().find(|summary| {
-                normalize_email_identity(Some(summary.email.as_str()))
-                    .map(|candidate| candidate == email)
-                    .unwrap_or(false)
-            }) {
-                return Some(hit.id.clone());
-            }
-        }
-    }
 
-    // 3) 本地默认实例绑定的账号（若有）
-    if let Ok(settings) = crate::modules::cursor_instance::load_default_settings() {
-        if let Some(bind_id) = settings.bind_account_id {
-            let trimmed = bind_id.trim();
-            if !trimmed.is_empty() && index.accounts.iter().any(|summary| summary.id == trimmed) {
-                return Some(trimmed.to_string());
+        // 3) 显式当前账号候选（按原语义顺序）：默认实例绑定、当前状态记录、旧 JSON 当前记录。
+        // 候选只做存在性校验；是否可用在锁外按单条详情校验。
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(settings) = crate::modules::cursor_instance::load_default_settings() {
+            if let Some(bind_id) = settings.bind_account_id {
+                let trimmed = bind_id.trim();
+                if !trimmed.is_empty() && index.accounts.iter().any(|summary| summary.id == trimmed)
+                {
+                    candidates.push(trimmed.to_string());
+                }
             }
         }
-    }
-
-    // 4) 记录的当前 id ∩ 现有账号 id 校验；仍不读详情文件
-    crate::modules::provider_current_state::resolve_existing_current_account_id(
-        "cursor",
-        index.accounts.iter().map(|summary| summary.id.as_str()),
-    )
-    // 5) 与 upstream v1.7.1 一致：记录不可用时回退到最近使用的账号（索引摘要，不读详情）
-    .or_else(|| {
-        index
+        if let Some(id) =
+            crate::modules::provider_current_state::resolve_existing_current_account_id(
+                "cursor",
+                index.accounts.iter().map(|summary| summary.id.as_str()),
+            )
+        {
+            if !candidates.contains(&id) {
+                candidates.push(id);
+            }
+        }
+        if let Some(id) =
+            crate::modules::provider_current_state::load_legacy_current_account_id("cursor")
+        {
+            if !candidates.contains(&id) && index.accounts.iter().any(|summary| summary.id == id) {
+                candidates.push(id);
+            }
+        }
+        let max_last_used = index
             .accounts
             .iter()
             .max_by_key(|summary| summary.last_used)
-            .map(|summary| summary.id.clone())
-    })
+            .map(|summary| summary.id.clone());
+        (candidates, max_last_used)
+    };
+
+    // 4) 逐个校验显式候选：跳过已过期的访问令牌（例如真实数据里过期绑定账号），
+    //    最多加载候选数量条详情（常量级，不扫描 4694 条账号）。
+    for id in &candidates {
+        if let Some(account) = load_account(id) {
+            if cursor_account_access_token_usable(&account) {
+                return Some(id.clone());
+            }
+        }
+    }
+    // 5) 与 upstream v1.7.1 一致的回退：首个存在的显式候选，否则最近使用账号。
+    candidates.into_iter().next().or(max_last_used)
 }
 
 pub(crate) fn resolve_current_account_id(accounts: &[CursorAccount]) -> Option<String> {
@@ -5770,20 +5811,39 @@ pub(crate) fn resolve_current_account_id(accounts: &[CursorAccount]) -> Option<S
         }
     }
 
+    let mut candidates: Vec<String> = Vec::new();
     if let Ok(settings) = crate::modules::cursor_instance::load_default_settings() {
         if let Some(bind_id) = settings.bind_account_id {
             let trimmed = bind_id.trim();
             if !trimmed.is_empty() && accounts.iter().any(|account| account.id == trimmed) {
-                return Some(trimmed.to_string());
+                candidates.push(trimmed.to_string());
             }
         }
     }
-
-    crate::modules::provider_current_state::resolve_existing_current_account_id(
-        "cursor",
-        accounts.iter().map(|account| account.id.as_str()),
-    )
-    .or_else(|| {
+    if let Some(id) =
+        crate::modules::provider_current_state::resolve_existing_current_account_id(
+            "cursor",
+            accounts.iter().map(|account| account.id.as_str()),
+        )
+    {
+        if !candidates.contains(&id) {
+            candidates.push(id);
+        }
+    }
+    if let Some(id) = crate::modules::provider_current_state::load_legacy_current_account_id("cursor")
+    {
+        if !candidates.contains(&id) && accounts.iter().any(|account| account.id == id) {
+            candidates.push(id);
+        }
+    }
+    for id in &candidates {
+        if let Some(account) = accounts.iter().find(|account| account.id == id.as_str()) {
+            if cursor_account_access_token_usable(account) {
+                return Some(id.clone());
+            }
+        }
+    }
+    candidates.into_iter().next().or_else(|| {
         accounts
             .iter()
             .max_by_key(|account| account.last_used)
