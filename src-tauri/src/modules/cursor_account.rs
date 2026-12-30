@@ -22,7 +22,7 @@ const ACCOUNTS_INDEX_FILE: &str = "cursor_accounts.json";
 const ACCOUNTS_DIR: &str = "cursor_accounts";
 const LOCAL_IMPORT_BACKUPS_DIR: &str = "cursor_local_import_backups";
 const CURSOR_QUOTA_ALERT_COOLDOWN_SECONDS: i64 = 10 * 60;
-const CURSOR_ACCESS_TOKEN_REFRESH_THRESHOLD_SECONDS: i64 = 5 * 60;
+const CURSOR_ACCESS_TOKEN_REFRESH_THRESHOLD_SECONDS: i64 = 7 * 24 * 60 * 60;
 const CURSOR_USAGE_QUERY_MIN_INTERVAL_SECONDS: i64 = 60;
 const CURSOR_INDEX_MAINTENANCE_DELAY_SECS: u64 = 10 * 60;
 const ARCHIVED_DUPLICATES_DIR: &str = "_archived_duplicates";
@@ -856,11 +856,30 @@ fn resolve_vscdb_auth_tokens(account: &CursorAccount) -> Result<(String, String)
 }
 
 fn normalize_account_tokens(account: &mut CursorAccount) -> Result<(), String> {
-    let (access_jwt, session_token) = resolve_vscdb_auth_tokens(account)?;
+    let access_jwt = bare_jwt_from_token(&account.access_token)?;
     account.access_token = access_jwt.clone();
-    account.refresh_token = Some(session_token.clone());
-    upsert_cursor_auth_raw_string(account, "accessToken", Some(access_jwt));
-    upsert_cursor_auth_raw_string(account, "refreshToken", Some(session_token));
+    // 保留真实 refresh token：不能再用 access JWT 构造的 session cookie 覆盖它。
+    // Cursor 桌面端写入 vscdb 的 session 由 resolve_vscdb_auth_tokens 单独构造。
+    if account
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_none()
+    {
+        account.refresh_token = Some(access_jwt.clone());
+    }
+    upsert_cursor_auth_raw_string(account, "accessToken", Some(access_jwt.clone()));
+    let has_raw_refresh = account
+        .cursor_auth_raw
+        .as_ref()
+        .and_then(|raw| raw.get("refreshToken"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    if !has_raw_refresh {
+        upsert_cursor_auth_raw_string(account, "refreshToken", account.refresh_token.clone());
+    }
     Ok(())
 }
 
@@ -4647,26 +4666,40 @@ async fn refresh_account_access_token_with_client(
     client: &reqwest::Client,
     account: &mut CursorAccount,
 ) -> Result<bool, String> {
-    let Some(refresh_token) = normalize_non_empty(account.refresh_token.as_deref()) else {
+    let candidates = cursor_refresh_token_candidates(account);
+    if candidates.is_empty() {
         return Ok(false);
-    };
-
-    let response = exchange_refresh_token_with_client(client, refresh_token.as_str()).await?;
-    if response.should_logout {
-        return Err("Cursor refresh token 已失效，请重新导入账号".to_string());
     }
 
-    let new_access_token = normalize_non_empty(response.access_token.as_deref())
-        .ok_or_else(|| "Cursor token 刷新响应缺少 access_token".to_string())?;
-    let new_refresh_token =
-        normalize_non_empty(response.refresh_token.as_deref()).or(Some(refresh_token));
+    let mut last_error: Option<String> = None;
+    for refresh_token in candidates.iter() {
+        let response = match exchange_refresh_token_with_client(client, refresh_token.as_str()).await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                last_error = Some(err);
+                continue;
+            }
+        };
+        if response.should_logout {
+            last_error = Some("Cursor refresh token 已失效，请重新登录或导入账号".to_string());
+            continue;
+        }
+        let Some(new_access_token) = normalize_non_empty(response.access_token.as_deref()) else {
+            last_error = Some("Cursor token 刷新响应缺少 access_token".to_string());
+            continue;
+        };
+        let new_refresh_token =
+            normalize_non_empty(response.refresh_token.as_deref()).or(Some(refresh_token.clone()));
+        account.access_token = new_access_token.clone();
+        account.refresh_token = new_refresh_token.clone();
+        upsert_cursor_auth_raw_string(account, "accessToken", Some(new_access_token));
+        upsert_cursor_auth_raw_string(account, "refreshToken", new_refresh_token);
+        let _ = normalize_account_tokens(account);
+        return Ok(true);
+    }
 
-    account.access_token = new_access_token.clone();
-    account.refresh_token = new_refresh_token.clone();
-    upsert_cursor_auth_raw_string(account, "accessToken", Some(new_access_token));
-    upsert_cursor_auth_raw_string(account, "refreshToken", new_refresh_token);
-    let _ = normalize_account_tokens(account);
-    Ok(true)
+    Err(last_error.unwrap_or_else(|| "Cursor refresh token 已失效，请重新登录或导入账号".to_string()))
 }
 
 async fn fetch_user_meta_with_client(
@@ -5033,22 +5066,57 @@ async fn refresh_usage_snapshot(
 // Refresh (updates our own account storage + fetches usage from official APIs)
 // ---------------------------------------------------------------------------
 
-fn cursor_refresh_token_can_refresh(account: &CursorAccount) -> bool {
-    let Some(refresh_token) = account
-        .refresh_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return false;
+fn push_cursor_refresh_candidate(candidates: &mut Vec<String>, value: Option<&str>) {
+    let Some(raw) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return;
     };
-    let refresh_jwt = refresh_token
-        .split_once("::")
-        .map(|(_, jwt)| jwt)
-        .unwrap_or(refresh_token)
-        .trim();
+    // `user_xxx::jwt` 是写入 Cursor 的 session cookie，不是 OAuth refresh token；
+    // 去掉 user_id 前缀后才是可提交给 oauth/token 的 JWT。WorkOS opaque
+    // refresh token（user_... 且含百分号编码、无 `::`）必须原样保留。
+    let candidate = if raw.starts_with("user_") && !raw.contains("::") && raw.contains('%') {
+        raw
+    } else if let Some((_, jwt)) = raw.split_once("::") {
+        jwt.trim()
+    } else {
+        raw
+    };
+    if !candidate.is_empty() && !candidates.iter().any(|item| item == candidate) {
+        candidates.push(candidate.to_string());
+    }
+}
+
+fn cursor_refresh_token_candidates(account: &CursorAccount) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let raw_refresh = account
+        .cursor_auth_raw
+        .as_ref()
+        .and_then(|raw| raw.get("refreshToken"))
+        .and_then(|value| value.as_str());
+    push_cursor_refresh_candidate(&mut candidates, raw_refresh);
+    push_cursor_refresh_candidate(&mut candidates, account.refresh_token.as_deref());
+    candidates
+}
+
+fn cursor_refresh_token_can_refresh(account: &CursorAccount) -> bool {
     let access_token = account.access_token.trim();
-    !access_token.is_empty() && refresh_jwt != access_token
+    let now = now_ts();
+    for token in cursor_refresh_token_candidates(account) {
+        if let Some(payload) = decode_access_token_payload(&token) {
+            if let Some(exp) = payload.get("exp").and_then(|value| value.as_i64()) {
+                if exp > now + 60 {
+                    return true;
+                }
+                continue;
+            }
+        }
+        // opaque refresh token 无法从本地解析到期时间，必须交给服务端判断；
+        // 但若它只是 access token 的复制且 access 已过期，则无需重复请求。
+        if token == access_token && access_token_needs_refresh(access_token) {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 fn is_cursor_unrefreshable_token_error(message: &str) -> bool {
@@ -5201,7 +5269,6 @@ async fn refresh_account_async_once(
     if usage_refreshed {
         account.usage_updated_at = Some(refreshed_at);
     }
-    account.last_used = refreshed_at;
     backfill_quota_pool_auth_id(&mut account);
     let updated = account.clone();
     let persist_started = std::time::Instant::now();
