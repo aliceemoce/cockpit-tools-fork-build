@@ -932,6 +932,7 @@ export function CursorAccountsPage({
       return (
         <div
           key={groupKey ? `${groupKey}-${account.id}` : account.id}
+          data-account-card="modern"
           className={`ghcp-account-card ${isCurrent ? 'current' : ''} ${isSelected ? 'selected' : ''} ${isBanned ? 'disabled' : ''}`}
         >
           <div className="card-top">
